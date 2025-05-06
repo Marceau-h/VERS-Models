@@ -1,14 +1,11 @@
-from pathlib import Path
 from typing import Optional
 
 import torch
-from torch import optim, nn
+from torch import nn
 from torch.utils.data import DataLoader
-from tqdm.auto import trange
 
 from src import BaseModel
 from src.Language import read_data
-from src.models import models
 
 
 def expand_model_vocabulary(model, new_src_vocab_size, new_trg_vocab_size, device=None):
@@ -66,8 +63,8 @@ def auto_train(
     model_args["input_size"] = lang_input.n_tokens
     model_args["output_size"] = lang_output.n_tokens
 
+    print(f"Model args: {model_args}")
     model = model_class(**model_args).to(device)
-
 
     dataset = torch.utils.data.TensorDataset(torch.tensor(X_train), torch.tensor(y_train))
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
