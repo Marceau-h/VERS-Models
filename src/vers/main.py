@@ -2,15 +2,13 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 from pathlib import Path
-from time import perf_counter_ns as ns
-from argparse import ArgumentParser
 
 import torch
 
-from src.Language import Language, read_data
-from src.eval import random_predict, do_full_eval
-from src.models import models
-from src.train import auto_train
+from .Language import Language, read_data
+from .eval import random_predict, do_full_eval
+from .models import models
+from .train import auto_train
 
 
 def main(
@@ -93,79 +91,3 @@ def main(
 
     if full_eval:
         do_full_eval(X_test, y_test, lang_input, lang_output, model, device=device)
-
-
-def pretty_time(ns: int) -> str:
-    """Convert nanoseconds to a pretty string representation of time"""
-    ns = ns // 1_000_000
-    ms = ns % 1_000
-    ns //= 1_000
-    s = ns % 60
-    ns //= 60
-    m = ns % 60
-    ns //= 60
-    h = ns
-    return f"{h}h {m}m {s}s {ms}ms"
-
-
-if __name__ == '__main__':
-
-    parser = ArgumentParser()
-
-    parser.add_argument("--train", action="store_true", help="Train the model")
-    parser.add_argument("--num_epochs", type=int, default=10, help="Number of epochs")
-    parser.add_argument("--batch_size", type=int, default=2048, help="Batch size")
-
-    parser.add_argument("--lang_input", type=str, default="", help="Path to the input language data")
-    parser.add_argument("--lang_name", type=str, default="", help="Name of the language data")
-    parser.add_argument("--make_lang", action="store_true", help="Make language data")
-    parser.add_argument("--overwrite_lang", action="store_true", help="Overwrite existing language data if it exists")
-
-    parser.add_argument("--full_eval", action="store_true", help="Run full evaluation")
-    parser.add_argument("--nb_predictions", type=int, default=10, help="Number of predictions to make")
-
-    parser.add_argument("--model_class", type=str, default="no_attn", help="Model class to use")
-
-    parser.add_argument("--datetime_str", type=str, default=None, help="Datetime string for loading the model")
-    parser.add_argument("--default_to_latest", action="store_true",
-                        help="Use the latest model if datetime_str is not provided")
-
-    parsed, unknown = parser.parse_known_args()
-    print("Parsed arguments:", parsed)
-    print("Unknown arguments:", unknown)
-    start_time = ns()
-
-    model_args = {}
-    for arg in unknown:
-        if arg.startswith("--"):
-            key, value = arg[2:].split("=")
-            model_args[key] = value
-
-    for key, value in model_args.items():
-        if value.isdigit():
-            model_args[key] = int(value)
-        else:
-            try:
-                model_args[key] = float(value)
-            except ValueError:
-                pass
-
-    print("Model arguments:", model_args)
-    print("Parsed arguments:", parsed)
-
-    main(
-        do_train=parsed.train,
-        num_epochs=parsed.num_epochs,
-        batch_size=parsed.batch_size,
-        lang_input=parsed.lang_input,
-        lang_name=parsed.lang_name,
-        make_lang=parsed.make_lang,
-        overwrite_lang=parsed.overwrite_lang,
-        full_eval=parsed.full_eval,
-        nb_predictions=parsed.nb_predictions,
-        model_class=parsed.model_class,
-        model_args=model_args,
-        datetime_str=parsed.datetime_str,
-        default_to_latest=parsed.default_to_latest
-    )
-    print(f"Done ! Took {pretty_time(ns() - start_time)}")
