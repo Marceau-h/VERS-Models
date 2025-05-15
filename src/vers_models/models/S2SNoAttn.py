@@ -13,8 +13,8 @@ try:
     from .BaseModel import BaseModel
     from ..Language import Language
 except ImportError:
-    from vers.models.BaseModel import BaseModel
-    from vers.Language import Language
+    from vers_models.models.BaseModel import BaseModel
+    from vers_models.Language import Language
 
 class S2SNoAttn(BaseModel):
     def __init__(self, **kwargs):
