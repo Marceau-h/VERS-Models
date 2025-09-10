@@ -329,6 +329,7 @@ class Language:
             max_length=1000,
             l1_sep = None,
             l2_sep = None,
+            from_lang: Optional[Path] = None,
             extra_vocab: Optional[Iterable[Collection[str]]] = None,
     ) -> Tuple[np.array, np.array, "Language", "Language"]:
         """Function to read data from a json file"""
@@ -342,8 +343,21 @@ class Language:
         with data_path.open("r") as f:
             pairs = json.load(f)
 
-        l1 = cls('1', sep=l1_sep)
-        l2 = cls('2', sep=l2_sep)
+        if from_lang is None:
+            l1 = cls('1', sep=l1_sep)
+            l2 = cls('2', sep=l2_sep)
+        else:
+            with open(from_lang, 'r') as f:
+                lang = json.load(f)
+
+            l1 = cls('1')
+            l2 = cls('2')
+
+            l1.restore_lang(lang['1'])
+            l2.restore_lang(lang['2'])
+
+            l1.sep = l1_sep
+            l2.sep = l2_sep
 
         if extra_vocab is not None:
             for token in extra_vocab[0]:
@@ -423,6 +437,7 @@ class Language:
             max_length: int = 1000,
             l_sep: Optional[str] = None,
             which_lang: Optional[int] = None,
+            from_lang: Optional[Path] = None,
             extra_vocab: Optional[Collection[str]] = None,
     ) -> Tuple[np.array, "Language"]:
         """Function to read data from a json file for an autoencoder"""
@@ -436,7 +451,15 @@ class Language:
         with data_path.open("r") as f:
             pairs = json.load(f)
 
-        l = cls('1', sep=l_sep)
+        if from_lang is None:
+            l = cls('1', sep=l_sep)
+        else:
+            with open(from_lang, 'r') as f:
+                lang = json.load(f)
+
+            l = cls('1')
+            l.restore_lang(lang['1'])
+            l.sep = l_sep
 
         if extra_vocab is not None:
             for token in extra_vocab:
