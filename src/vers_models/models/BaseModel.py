@@ -330,6 +330,24 @@ class BaseModel(ABC, nn.Module):
         else:
             raise TypeError("src must be a numpy array, list, or torch tensor")
 
+    def handle_unknown_tokens(self, src:Union[ndarray, list, Tensor], lang:Language) -> Tensor:
+        """Checks for tokens not in the vocabulary and replaces them with the UNK token"""
+        tensor = self.to_tensor(src)
+
+        if tensor.dim() == 1:
+            mask = tensor >= lang.n_tokens
+            if mask.any():
+                print(f"Warning: Found unknown tokens in input: {tensor[mask].tolist()}")
+                tensor[mask] = lang.UNK_ID
+        else:
+            mask = tensor >= lang.n_tokens
+            if mask.any():
+                print(f"Warning: Found {mask.sum().item()} unknown tokens in batch")
+                tensor[mask] = lang.UNK_ID
+
+        return tensor
+
+
     def to(self, device: Union[str, torch.device]) -> Type["BaseModel"]:
         """Move the model to the specified device."""
         self.device = torch.device(device)
