@@ -322,6 +322,34 @@ class BaseModel(ABC, nn.Module):
 
         return model, params, model_dir
 
+    @classmethod
+    def load_with_languages(
+            cls,
+            /,
+            lang_name: str,
+            input_lang: "Language",
+            output_lang: "Language", 
+            *args,
+            datetime_str: Optional[str] = None,
+            default_to_latest: bool = True,
+            device: Optional[Union[str, torch.device]] = None,
+            **kwargs
+    ) -> tuple[type["BaseModel"], dict[str, Any], Path]:
+        """Load the model and automatically set the current languages for fine-tuning."""
+        model, params, model_dir = cls.load(
+            lang_name, *args, datetime_str=datetime_str, 
+            default_to_latest=default_to_latest, device=device, **kwargs
+        )
+        
+        model.set_current_languages(input_lang, output_lang)
+        
+        return model, params, model_dir
+
+    def set_current_languages(self, input_lang: "Language", output_lang: "Language"):
+        """Set the current input and output languages for the model."""
+        self._current_input_lang = input_lang
+        self._current_output_lang = output_lang
+
     def to_tensor(self, src:Union[ndarray, list, Tensor]) -> Tensor:
         if isinstance(src, (ndarray, list)):
             return torch.tensor(src, dtype=torch.long, device=self.device)
@@ -346,6 +374,118 @@ class BaseModel(ABC, nn.Module):
                 tensor[mask] = lang.UNK_ID
 
         return tensor
+
+
+    def _merge_vocabularies(self, old_lang: "Language", new_lang: "Language") -> "Language":
+        """Merge vocabularies by building upon the old language and extending it with new tokens."""
+        if new_lang.n_tokens >= old_lang.n_tokens:
+            
+            for i in range(old_lang.n_tokens):
+                if (
+                    i not in new_lang.index2token 
+                    or new_lang.index2token[i] != old_lang.index2token[i]
+                ):
+                        break
+            else:
+                return new_lang
+        
+        merged_lang = Language(old_lang.name, old_lang.sep)
+        
+        merged_lang.token2index = old_lang.token2index.copy()
+        merged_lang.index2token = old_lang.index2token.copy() 
+        merged_lang.token2count = old_lang.token2count.copy()
+        merged_lang.n_tokens = old_lang.n_tokens
+        merged_lang.max_length = old_lang.max_length
+        
+        for token in new_lang.token2index.keys():
+            if token not in merged_lang.token2index:
+                merged_lang.token2index[token] = merged_lang.n_tokens
+                merged_lang.index2token[merged_lang.n_tokens] = token
+                if token in new_lang.token2count:
+                    merged_lang.token2count[token] = new_lang.token2count[token]
+                else:
+                    merged_lang.token2count[token] = 1
+                merged_lang.n_tokens += 1
+        
+        # Keep the biggest max_length between the two languages
+        merged_lang.max_length = max(old_lang.max_length, new_lang.max_length)
+        
+        return merged_lang
+
+    def _create_vocab_mapping(self, old_lang: "Language", new_lang: "Language") -> dict:
+        """Create a mapping from old vocabulary indices to new vocabulary indices."""
+        mapping = {}
+        for old_idx, token in old_lang.index2token.items():
+            if token in new_lang.token2index:
+                mapping[old_idx] = new_lang.token2index[token]
+        return mapping
+
+    def _resize_embedding_layer(
+            self, 
+            embedding_layer: nn.Embedding, 
+            new_vocab_size: int, 
+            vocab_mapping: dict,
+            init_std: float = 0.1
+    ) -> nn.Embedding:
+        """Resize an embedding layer to accommodate a new vocabulary size."""
+        old_vocab_size, embed_dim = embedding_layer.weight.shape
+        
+        if new_vocab_size <= old_vocab_size:
+            return embedding_layer
+            
+        new_embedding = nn.Embedding(new_vocab_size, embed_dim).to(embedding_layer.weight.device)
+        
+        nn.init.normal_(new_embedding.weight, mean=0.0, std=init_std)
+        
+        with torch.no_grad():
+            for old_idx, new_idx in vocab_mapping.items():
+                if old_idx < old_vocab_size and new_idx < new_vocab_size:
+                    new_embedding.weight[new_idx] = embedding_layer.weight[old_idx]
+        
+        return new_embedding
+
+    def _resize_linear_layer(
+            self, 
+            linear_layer: nn.Linear, 
+            new_output_size: int, 
+            vocab_mapping: dict,
+            init_std: float = 0.1,
+            resize_input: bool = False
+    ) -> nn.Linear:
+        """Resize a linear layer's output (or input) dimension to accommodate new vocabulary."""
+        if resize_input:
+            old_size = linear_layer.in_features
+            new_size = new_output_size
+            in_features = new_size
+            out_features = linear_layer.out_features
+        else:
+            old_size = linear_layer.out_features
+            new_size = new_output_size
+            in_features = linear_layer.in_features
+            out_features = new_size
+        
+        if new_size <= old_size:
+            return linear_layer
+            
+        new_linear = nn.Linear(in_features, out_features).to(linear_layer.weight.device)
+        
+        nn.init.normal_(new_linear.weight, mean=0.0, std=init_std)
+        if new_linear.bias is not None:
+            nn.init.normal_(new_linear.bias, mean=0.0, std=init_std)
+        
+        with torch.no_grad():
+            if resize_input:
+                for old_idx, new_idx in vocab_mapping.items():
+                    if old_idx < old_size and new_idx < new_size:
+                        new_linear.weight[:, new_idx] = linear_layer.weight[:, old_idx]
+            else:
+                for old_idx, new_idx in vocab_mapping.items():
+                    if old_idx < old_size and new_idx < new_size:
+                        new_linear.weight[new_idx] = linear_layer.weight[old_idx]
+                        if new_linear.bias is not None and linear_layer.bias is not None:
+                            new_linear.bias[new_idx] = linear_layer.bias[old_idx]
+        
+        return new_linear
 
 
     def to(self, device: Union[str, torch.device]) -> Type["BaseModel"]:
@@ -380,6 +520,17 @@ class BaseModel(ABC, nn.Module):
             **kwargs,
     ):
         raise NotImplementedError("Train method not implemented")
+
+    @abstractmethod
+    def finetune(
+            self,
+            new_input_lang: "Language",
+            new_output_lang: "Language",
+            preserve_weights: bool = True,
+            init_std: float = 0.1
+    ):
+        """Fine-tune the model for new languages by adjusting layer sizes and preserving weights."""
+        raise NotImplementedError("Finetune method not implemented")
 
     def __del__(self):
         if not list(self.model_dir.iterdir()):
