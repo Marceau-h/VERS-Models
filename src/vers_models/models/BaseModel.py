@@ -411,16 +411,15 @@ class BaseModel(ABC, nn.Module):
         merged_lang.n_tokens = old_lang.n_tokens
         merged_lang.max_length = old_lang.max_length
         
-        for token in new_lang.token2index.keys():
-            if token not in merged_lang.token2index:
-                merged_lang.token2index[token] = merged_lang.n_tokens
-                merged_lang.index2token[merged_lang.n_tokens] = token
-                if token in new_lang.token2count:
-                    merged_lang.token2count[token] = new_lang.token2count[token]
-                else:
-                    merged_lang.token2count[token] = 1
-                merged_lang.n_tokens += 1
-        
+        new_tokens = set(new_lang.token2index.keys()) - set(merged_lang.token2index.keys())
+        for token in new_tokens:
+            merged_lang.token2index[token] = merged_lang.n_tokens
+
+            merged_lang.index2token[merged_lang.n_tokens] = token
+            merged_lang.token2count[token] += new_lang.token2count.get(token, 1) # .get() to be extra safe
+
+            merged_lang.n_tokens += 1
+
         # Keep the biggest max_length between the two languages
         merged_lang.max_length = max(old_lang.max_length, new_lang.max_length)
         
@@ -428,11 +427,12 @@ class BaseModel(ABC, nn.Module):
 
     def _create_vocab_mapping(self, old_lang: "Language", new_lang: "Language") -> dict:
         """Create a mapping from old vocabulary indices to new vocabulary indices."""
-        mapping = {}
-        for old_idx, token in old_lang.index2token.items():
-            if token in new_lang.token2index:
-                mapping[old_idx] = new_lang.token2index[token]
-        return mapping
+        return {
+            old_idx: new_lang.token2index[token]
+            for old_idx, token in old_lang.index2token.items()
+            if token in new_lang.token2index
+            # But since we are supposed to merge vocabularies, this should not happen, I could remove it we'll see
+        }
 
     def _resize_embedding_layer(
             self, 
