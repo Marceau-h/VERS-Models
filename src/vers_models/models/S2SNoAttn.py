@@ -6,7 +6,7 @@ from typing import Union, Optional, List, Iterable
 from numpy import ndarray
 import torch
 from torch import nn, Tensor
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader
 from tqdm import trange
 
 try:
@@ -72,13 +72,15 @@ class S2SNoAttn(BaseModel):
         batch_size, trg_len = trg.size()
         trg_vocab_size = self.fc.out_features
 
-        outputs = torch.zeros(batch_size, trg_len, trg_vocab_size).to(src.device)
+        outputs = torch.zeros(batch_size, trg_len, trg_vocab_size, device=src.device)
 
         embedded_src = self.encoder_embedding(src)
         encoder_outputs, (hidden, cell) = self.encoder_lstm(embedded_src)
 
-        hidden = torch.cat([hidden[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
-        cell = torch.cat([cell[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
+        hidden = hidden.view(self.num_layers, 2, batch_size, self.hidden_size)
+        hidden = torch.cat([hidden[:, 0, :, :], hidden[:, 1, :, :]], dim=2)
+        cell = cell.view(self.num_layers, 2, batch_size, self.hidden_size)
+        cell = torch.cat([cell[:, 0, :, :], cell[:, 1, :, :]], dim=2)
 
         input_ = trg[:, 0]
 
@@ -105,8 +107,10 @@ class S2SNoAttn(BaseModel):
             if len(hidden.shape) != 3:
                 raise ValueError("Hidden shape is not 3D")
 
-            hidden = torch.cat([hidden[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
-            cell = torch.cat([cell[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
+            hidden = hidden.view(self.num_layers, 2, 1, self.hidden_size)
+            hidden = torch.cat([hidden[:, 0, :, :], hidden[:, 1, :, :]], dim=2)
+            cell = cell.view(self.num_layers, 2, 1, self.hidden_size)
+            cell = torch.cat([cell[:, 0, :, :], cell[:, 1, :, :]], dim=2)
 
             input_ = torch.tensor([lang_output.SOS_ID], device=self.device)
 
@@ -137,8 +141,10 @@ class S2SNoAttn(BaseModel):
             if len(hidden.shape) != 3:
                 raise ValueError("Hidden shape is not 3D")
 
-            hidden = torch.cat([hidden[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
-            cell = torch.cat([cell[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
+            hidden = hidden.view(self.num_layers, 2, batch_size, self.hidden_size)
+            hidden = torch.cat([hidden[:, 0, :, :], hidden[:, 1, :, :]], dim=2)
+            cell = cell.view(self.num_layers, 2, batch_size, self.hidden_size)
+            cell = torch.cat([cell[:, 0, :, :], cell[:, 1, :, :]], dim=2)
 
             input_tokens = torch.full((batch_size,), lang_output.SOS_ID, device=self.device, dtype=torch.long)
             active_mask = torch.ones(batch_size, dtype=torch.bool, device=self.device)
@@ -198,7 +204,7 @@ class S2SNoAttn(BaseModel):
             for src, trg in dataloader:
                 src, trg = src.to(device), trg.to(device)
 
-                self.optimizer.zero_grad()
+                self.optimizer.zero_grad(set_to_none=True)
                 if scaler is not None:
                     with torch.amp.autocast("cuda"):
                         output = self(src, trg)
