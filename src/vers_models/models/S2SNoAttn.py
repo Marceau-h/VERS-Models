@@ -77,8 +77,8 @@ class S2SNoAttn(BaseModel):
         embedded_src = self.encoder_embedding(src)
         encoder_outputs, (hidden, cell) = self.encoder_lstm(embedded_src)
 
-        hidden = torch.cat((hidden[-2, :, :], hidden[-1, :, :]), dim=1).unsqueeze(0)
-        cell = torch.cat((cell[-2, :, :], cell[-1, :, :]), dim=1).unsqueeze(0)
+        hidden = torch.cat([hidden[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
+        cell = torch.cat([cell[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
 
         input_ = trg[:, 0]
 
@@ -105,8 +105,8 @@ class S2SNoAttn(BaseModel):
             if len(hidden.shape) != 3:
                 raise ValueError("Hidden shape is not 3D")
 
-            hidden = torch.cat((hidden[-2, :, :], hidden[-1, :, :]), dim=1).unsqueeze(0)
-            cell = torch.cat((cell[-2, :, :], cell[-1, :, :]), dim=1).unsqueeze(0)
+            hidden = torch.cat([hidden[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
+            cell = torch.cat([cell[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
 
             input_ = torch.tensor([lang_output.SOS_ID], device=self.device)
 
@@ -137,8 +137,8 @@ class S2SNoAttn(BaseModel):
             if len(hidden.shape) != 3:
                 raise ValueError("Hidden shape is not 3D")
 
-            hidden = torch.cat((hidden[-2, :, :], hidden[-1, :, :]), dim=1).unsqueeze(0)
-            cell = torch.cat((cell[-2, :, :], cell[-1, :, :]), dim=1).unsqueeze(0)
+            hidden = torch.cat([hidden[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
+            cell = torch.cat([cell[2*i:2*i+2, :, :] for i in range(self.num_layers)], dim=2)
 
             input_tokens = torch.full((batch_size,), lang_output.SOS_ID, device=self.device, dtype=torch.long)
             active_mask = torch.ones(batch_size, dtype=torch.bool, device=self.device)
