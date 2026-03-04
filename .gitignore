@@ -2,12 +2,19 @@
 .idea/
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+uv.lock
 
 # Compiled sources
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
+dist/
+build/
+*.egg-info/
 
 # Input files
 *.txt
@@ -15,6 +22,8 @@ __pycache__/
 # Models and languages
 langs/**/
 models/**/
+checkpoints/**/
+logs/**/
 *.state
 *.npy
 *.pth
@@ -22,11 +31,12 @@ models/**/
 # Results and parameters
 evals/**/
 errors/**/
+profiler_trace_*.json
 *.csv
 *.json
 *.ndjson
 *.parquet
 
 !/configs/*.json
-!\LICENSE.txt
 !/examples/*.json
+!LICENSE.txt
