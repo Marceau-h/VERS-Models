@@ -50,7 +50,7 @@ vers --help
 Cela vous donnera une liste de toutes les options disponibles et de leur description.
 
 ##### Options spécifiques à un modèle:
-Les modèles ont également des options qui leur sont propres, en effer, selon l'architecture choisie, différents hyperparamètres peuvent être modifiés. Par exemple, pour le modèle `multi_head_attn`, vous pouvez modifier le nombre de têtes d'attention avec l'option `--num_heads`. Les options disponibles pour chaque modèle sont listées dans le fichier de configuration correspondant dans le dossier `config`, certaines options à spécifier obligatoirement (notifiées par `TO SPECIFY`) et d'autres ont des valeurs par défaut.
+Les modèles ont également des options qui leur sont propres, en effet, selon l'architecture choisie, différents hyperparamètres peuvent être modifiés. Par exemple, pour le modèle `multi_head_attn`, vous pouvez modifier le nombre de têtes d'attention avec l'option `--num_heads`. Les options disponibles pour chaque modèle sont listées dans le fichier de configuration correspondant dans le dossier `config`, certaines options à spécifier obligatoirement (notifiées par `TO SPECIFY`) et d'autres ont des valeurs par défaut.
 Si vous voulez lister les options disponibles pour un modèle, vous pouvez le faire en lançant la commande suivante:
 ```bash
 vers --model_help [model_class]
@@ -63,4 +63,4 @@ vers --model_help multi_head_attn
 
 
 ## License
-Ce projet est sous licence AGPL-3.0+ voir le fichier [LICENSE](https://github.com/Marceau-H/VERS/blob/master/LICENSE.txt) pour plus de détails.
+Ce projet est sous licence AGPL-3.0+ voir le fichier [LICENSE](https://github.com/Marceau-H/VERS-Models/blob/master/LICENSE.txt) pour plus de détails.
