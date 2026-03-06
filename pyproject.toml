@@ -5,26 +5,21 @@ build-backend = "hatchling.build"
 [project]
 name = "vers-models"
 dynamic = ["version"]
-description = ''
+description = "Sequence-to-sequence models and utilities for verse analysis"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 license = "AGPL-3.0-or-later"
-keywords = []
+keywords = ["nlp", "seq2seq", "transformer", "poetry", "metrics"]
 authors = [
     { name = "Marceau", email = "pypi@marceau-h.fr" },
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: Implementation :: CPython",
-    "Programming Language :: Python :: Implementation :: PyPy",
 ]
 dependencies = [
     "torch>=2.0.0",
@@ -32,23 +27,31 @@ dependencies = [
     "scikit-learn",
     "tqdm",
     "jiwer",
-    "kaleido",
     "polars",
 ]
 
-[project.urls]
-Documentation = "https://github.com/Marceau-H/vers_models#readme"
-Issues = "https://github.com/Marceau-H/vers_models/issues"
-Source = "https://github.com/Marceau-H/vers_models"
+[project.optional-dependencies]
+viz = [
+    "plotly",
+    "kaleido",
+]
 
+[project.urls]
+Documentation = "https://github.com/Marceau-H/VERS-Models#readme"
+Issues = "https://github.com/Marceau-H/VERS-Models/issues"
+Source = "https://github.com/Marceau-H/VERS-Models"
 
 [tool.hatch.version]
 path = "src/vers_models/__about__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vers_models"]
 
 [tool.hatch.envs.types]
 extra-dependencies = [
     "mypy>=1.0.0",
 ]
+
 [tool.hatch.envs.types.scripts]
 check = "mypy --install-types --non-interactive {args:src/vers_models tests}"
 
@@ -70,7 +73,30 @@ exclude_lines = [
     "if TYPE_CHECKING:",
 ]
 
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov",
+    "ruff",
+    "mypy",
+]
+
 [project.scripts]
 vers = "vers_models.cli:cli"
 vers-models = "vers_models.cli:cli"
-
