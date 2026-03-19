@@ -2,29 +2,35 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import json
-from collections.abc import Collection, MutableMapping
+import logging
+from collections.abc import Collection, Iterable
 from io import StringIO
 from pathlib import Path
 from re import Pattern, compile, escape
-from typing import Any, Tuple, Optional, List, Union, Iterable, Set
+from typing import Any
 from unicodedata import normalize
 
 import numpy as np
 import torch
 from sklearn.model_selection import train_test_split
 
+logger = logging.getLogger(__name__)
+
+from typing import List, Optional, Set, Tuple, Union
+
 RANDOM_STATE = 42
-TRAIN_DEV_TEST_SPLIT = (.7, .15, .15)
+TRAIN_DEV_TEST_SPLIT = (0.7, 0.15, 0.15)
 SHUFFLE = True
 
 SOS_ID = 0
-SOS_TOKEN = 'SOS'
+SOS_TOKEN = "<SOS>"
 EOS_ID = 1
-EOS_TOKEN = 'EOS'
+EOS_TOKEN = "<EOS>"
 PAD_ID = 2
-PAD_TOKEN = 'PAD'
+PAD_TOKEN = "<PAD>"
 UNK_ID = 3
-UNK_TOKEN = 'UNK'
+UNK_TOKEN = "<UNK>"
+
 
 assert .999 < sum(TRAIN_DEV_TEST_SPLIT) < 1.001, f"TRAIN_DEV_TEST_SPLIT must sum to 1, got {sum(TRAIN_DEV_TEST_SPLIT)}"
 TRAIN_PART = TRAIN_DEV_TEST_SPLIT[0]
@@ -109,6 +115,8 @@ class CustomDict(dict[Any, Any]):
 
 
 class Language:
+    """Vocabulary, tokenization, and sequence encoding utilities for a language."""
+
     SOS_ID = SOS_ID
     SOS_TOKEN = SOS_TOKEN
     EOS_ID = EOS_ID
@@ -118,167 +126,270 @@ class Language:
     UNK_ID = UNK_ID
     UNK_TOKEN = UNK_TOKEN
 
-    def __init__(self, name: str, sep: Optional[Union[str, List[str]]] = None) -> None:
+    def __init__(self, name: str, sep: str | list[str] | None = None) -> None:
         self.name: str = name
-        self.token2index: CustomDict[str, int] = CustomDict(
+        self.token2index: CustomDict = CustomDict(
             {
                 self.SOS_TOKEN: self.SOS_ID,
                 self.EOS_TOKEN: self.EOS_ID,
                 self.PAD_TOKEN: self.PAD_ID,
-                self.UNK_TOKEN: self.UNK_ID
+                self.UNK_TOKEN: self.UNK_ID,
             },
             key_type=str,
-            value_type=int
+            value_type=int,
         )
-        self.token2count: CustomDict[str, int] = CustomDict(
-            {},
+        self.token2count: CustomDict = CustomDict(
+            {
+                self.SOS_TOKEN: 0,
+                self.EOS_TOKEN: 0,
+                self.PAD_TOKEN: 0,
+                self.UNK_TOKEN: 0,
+            },
             key_type=str,
-            value_type=int
+            value_type=int,
         )
-        self.index2token: CustomDict[int, str] = CustomDict(
+        self.index2token: CustomDict = CustomDict(
             {
                 self.SOS_ID: self.SOS_TOKEN,
                 self.EOS_ID: self.EOS_TOKEN,
                 self.PAD_ID: self.PAD_TOKEN,
-                self.UNK_ID: self.UNK_TOKEN
+                self.UNK_ID: self.UNK_TOKEN,
             },
             key_type=int,
-            value_type=str
+            value_type=str,
         )
 
-        self._special_tokens = { # Mangled as it shouldn't be edited
+        self._special_tokens: set[str] = {
             self.SOS_TOKEN,
             self.EOS_TOKEN,
             self.PAD_TOKEN,
-            self.UNK_TOKEN
+            self.UNK_TOKEN,
         }
-
-        self._special_ids = { # Mangled as it shouldn't be edited
+        self._special_ids: set[int] = {
             self.SOS_ID,
             self.EOS_ID,
             self.PAD_ID,
-            self.UNK_ID
+            self.UNK_ID,
         }
 
         self.n_tokens: int = 4
         self.max_length: int = 0
-        self.sep: Optional[Union[str, List[str]]] = sep
-        self.re_sep: Optional[str] = None
-        self.re_sep_compiled: Optional[Pattern] = None
+        self._sep: str | list[str] | None = None
+        self.re_sep: str | None = None
+        self.re_sep_compiled: Pattern[str] | None = None
+        self.sep = sep
     @property
-    def special_tokens(self) -> Set[str]:
+    def sep(self) -> str | list[str] | None:
+        return self._sep
+
+    @sep.setter
+    def sep(self, value: str | list[str] | None) -> None:
+        if value is None or isinstance(value, str):
+            self._sep = value
+            self.re_sep = None
+            self.re_sep_compiled = None
+        elif isinstance(value, list):
+            if not value or not all(isinstance(s, str) and s for s in value):
+                raise ValueError("sep list must be a non-empty list of non-empty strings")
+            self._sep = list(value)
+            self.re_sep = "|".join(f"(?:{escape(s)})" for s in self._sep)
+            self.re_sep_compiled = compile(self.re_sep)
+        else:
+            raise ValueError("sep must be None, a string, or a list of strings")
+    @property
+    def special_tokens(self) -> set[str]:
         return self._special_tokens
     @property
-    def special_ids(self) -> Set[int]:
+    def special_ids(self) -> set[int]:
         return self._special_ids
     def itoken(self, index: int) -> str:
-        """Function to get the token from the index"""
         return self.index2token.get(index, self.UNK_TOKEN)
     def tindex(self, token: str) -> int:
-        """Function to get the index from the token"""
         return self.token2index.get(token, self.UNK_ID)
     @staticmethod
     def normalize(s: str) -> str:
-        """Normalize a string to NFKC form."""
-        return normalize('NFKC', s)
-    def sent_iter(self, sentence: str) -> Collection[str]:
-        """Function to iterate over the tokens of a sentence"""
-        if self.sep is None:
-            return sentence
-
-        if self.re_sep is None:
-            if self.re_sep is not None:
+        """Normalize to NFKC so composed and decomposed forms share the same codepoints."""
+        return normalize("NFKC", s)
+    def sent_iter(self, sentence: str) -> list[str]:
+        normalized = self.normalize(sentence)
+        if self._sep is None:
+            return list(normalized)
+        if isinstance(self._sep, str):
+            return normalized.split(self._sep)
+        if isinstance(self._sep, list):
+            if self.re_sep_compiled is None:
+                if self.re_sep is None:
+                    self.re_sep = "|".join(f"(?:{escape(s)})" for s in self._sep)
                 self.re_sep_compiled = compile(self.re_sep)
-                return self.re_sep_compiled.split(sentence)
-            elif isinstance(self.sep, list):
-                self.re_sep = '|'.join(f"(?:{escape(s)})" for s in self.sep)
-                self.re_sep_compiled = compile(self.re_sep)
-                return self.re_sep_compiled.split(sentence)
-            elif isinstance(self.sep, str):
-                return sentence.split(self.sep)
-            else:
-                raise ValueError("sep must be a string or a list of strings")
-        elif isinstance(self.re_sep_compiled, Pattern):
-            return self.re_sep_compiled.split(sentence)
-        else:
-            raise ValueError("re_sep must be a Pattern object (if defined)")
+            return self.re_sep_compiled.split(normalized)
+        raise ValueError("sep must be None, a string, or a list of strings")
     def sent_uniter(self, sentence: Collection[str]) -> str:
-        """Function to unite the tokens of a sentence"""
-        if self.sep is None:
+        if self._sep is None:
             return "".join(sentence)
-
-        if isinstance(self.sep, str):
-            return self.sep.join(sentence)
-
-        if isinstance(self.sep, list):
-            return self.sep[0].join(sentence)
-
-        raise ValueError(
-            "sep must be a string or a list of strings, "
-            "can't concatenate back the sentence with the given sep"
-            )
+        if isinstance(self._sep, str):
+            return self._sep.join(sentence)
+        if isinstance(self._sep, list):
+            return self._sep[0].join(sentence)
+        raise ValueError("sep must be None, a string, or a list of strings")
     def sent_len(self, sentence: str) -> int:
-        """Function to get the length of a sentence"""
         return len(self.sent_iter(sentence))
     def add_sentence(self, sentence: str) -> None:
-        """Function to add a sentence to the language"""
-        sentence = self.normalize(sentence)
-        iterator_ = self.sent_iter(sentence)
-
-        for token in iterator_:
+        tokens = self.sent_iter(sentence)
+        for token in tokens:
             self.add_token(token)
-
-        self.max_length = max(self.max_length, len(iterator_))
+        self.max_length = max(self.max_length, len(tokens))
     def add_token(self, token: str) -> None:
-        """Function to add a token to the language (if it is not already in it)"""
         if token not in self.token2index:
             self.token2index[token] = self.n_tokens
             self.token2count[token] = 1
             self.index2token[self.n_tokens] = token
             self.n_tokens += 1
         else:
-            self.token2count[token] += 1
+            self.token2count[token] = self.token2count.get(token, 0) + 1
     def add_tokens(self, tokens: Iterable[str]) -> None:
-        """Takes a list of tokens and adds the ones that were not in the language"""
-        _ = [
+        for token in tokens:
             self.add_token(token)
-            for token in tokens
-        ]
-    def indices_from_sentence(self, sentence: str) -> List[int]:
-        """Function to get the indices from a sentence"""
+    def encode_sentence(self, sentence: str, max_length: int | None = None) -> list[int]:
+        """Encode a sentence as [SOS_ID, ..., EOS_ID] without trailing padding."""
+        tokens = self.sent_iter(sentence)
+        if max_length is not None:
+            tokens = tokens[:max_length]
+        return [self.SOS_ID] + [self.tindex(token) for token in tokens] + [self.EOS_ID]
+    def indices_from_sentence(self, sentence: str, truncate: bool = False) -> list[int]:
+        """Encode a sentence with SOS, EOS, and right-padding up to max_length."""
+        tokens = self.sent_iter(sentence)
+        if truncate and self.max_length > 0:
+            tokens = tokens[: self.max_length]
+        pad_count = max(0, self.max_length - len(tokens))
         return (
-                [self.SOS_ID]
-                + [self.tindex(token) for token in self.sent_iter(sentence)]
-                + [self.EOS_ID]
-                + [self.PAD_ID] * (self.max_length - self.sent_len(sentence))
+            [self.SOS_ID]
+            + [self.tindex(token) for token in tokens]
+            + [self.EOS_ID]
+            + [self.PAD_ID] * pad_count
         )
-    def sentence_from_indices(self, indices: List[int]) -> str:
-        """Function to get the sentence from the indices"""
-        return self.sent_uniter(
-            [self.itoken(index)
-             for index in indices
-             if index not in [self.SOS_ID, self.EOS_ID, self.PAD_ID]]
-        )
-    def index2token_sent(self, indices_batch) -> List[List[str]]:
-        """Convert a batch of index sequences to token lists, removing special tokens."""
+    def sentence_from_indices(self, indices: Iterable[int]) -> str:
+        """Decode a sequence of token IDs into a string, omitting SOS/EOS/PAD."""
+        skip = {self.SOS_ID, self.EOS_ID, self.PAD_ID}
+        return self.sent_uniter([self.itoken(int(index)) for index in indices if int(index) not in skip])
+    def index2token_sent(self, indices_batch: np.ndarray | torch.Tensor | list[list[int]]) -> list[list[str]]:
+        """Convert a batch of index sequences to token lists, removing PAD tokens."""
         if isinstance(indices_batch, torch.Tensor):
-            indices = indices_batch.cpu().numpy()
-        else:
+            indices = indices_batch.detach().cpu().numpy()
+        elif isinstance(indices_batch, np.ndarray):
             indices = indices_batch
-        if isinstance(indices, np.ndarray) and indices.ndim == 1:
+        else:
+            indices = np.asarray(indices_batch)
+
+        if indices.ndim == 1:
             indices = indices[np.newaxis, :]
 
-        temp = [
-            [
-                self.itoken(idx)
-                for idx in row
-                if idx not in {self.PAD_ID}
-            ]
+        return [
+            [self.itoken(int(idx)) for idx in row if int(idx) != self.PAD_ID]
             for row in indices
         ]
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize Language state without mutating self."""
+        return {
+            "name": self.name,
+            "token2index": dict(self.token2index),
+            "token2count": dict(self.token2count),
+            "index2token": {str(k): v for k, v in self.index2token.items()},
+            "special_tokens": sorted(self._special_tokens),
+            "special_ids": sorted(self._special_ids),
+            "n_tokens": self.n_tokens,
+            "max_length": self.max_length,
+            "sep": list(self._sep) if isinstance(self._sep, list) else self._sep,
+            "re_sep": self.re_sep,
+        }
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Language":
+        lang = cls(data.get("name", "1"))
+        lang.restore_lang(data)
+        return lang
+    def reintify_lang(self) -> None:
+        self.token2index = CustomDict(
+            {k: int(v) for k, v in self.token2index.items()},
+            key_type=str,
+            value_type=int,
+        )
+        self.index2token = CustomDict(
+            {int(k): v for k, v in self.index2token.items()},
+            key_type=int,
+            value_type=str,
+        )
+    def restore_lang(self, lang: dict[str, Any]) -> None:
+        self.name = str(lang.get("name", self.name))
+        self.token2index = CustomDict(
+            {str(k): int(v) for k, v in lang["token2index"].items()},
+            key_type=str,
+            value_type=int,
+        )
+        self.index2token = CustomDict(
+            {int(k): str(v) for k, v in lang["index2token"].items()},
+            key_type=int,
+            value_type=str,
+        )
+        self.token2count = CustomDict(
+            {str(k): int(v) for k, v in lang.get("token2count", {}).items()},
+            key_type=str,
+            value_type=int,
+        )
 
+        raw_special_tokens = lang.get("special_tokens", lang.get("_special_tokens", []))
+        raw_special_ids = lang.get("special_ids", lang.get("_special_ids", []))
+        self._special_tokens = set(raw_special_tokens) if raw_special_tokens else {
+            self.SOS_TOKEN,
+            self.EOS_TOKEN,
+            self.PAD_TOKEN,
+            self.UNK_TOKEN,
+        }
+        self._special_ids = {int(i) for i in raw_special_ids} if raw_special_ids else {
+            self.SOS_ID,
+            self.EOS_ID,
+            self.PAD_ID,
+            self.UNK_ID,
+        }
+        for tok in self._special_tokens:
+            self.token2count.setdefault(tok, 0)
 
-        return temp
+        self.n_tokens = int(lang.get("n_tokens", len(self.token2index)))
+        self.max_length = int(lang.get("max_length", 0))
+
+        sep_val = lang.get("sep", lang.get("_sep"))
+        self.sep = sep_val
+        if isinstance(self._sep, list) and self.re_sep_compiled is None and lang.get("re_sep"):
+            self.re_sep = lang["re_sep"]
+            self.re_sep_compiled = compile(self.re_sep)
+    @staticmethod
+    def _init_languages_pair(
+        cls_ref: type["Language"],
+        l1_sep: str | list[str] | None,
+        l2_sep: str | list[str] | None,
+        from_lang: str | Path | None,
+        extra_vocab: Iterable[Iterable[str]] | None,
+    ) -> tuple["Language", "Language"]:
+        if from_lang is None:
+            l1 = cls_ref("1", sep=l1_sep)
+            l2 = cls_ref("2", sep=l2_sep)
+        else:
+            from_path = Path(from_lang)
+            if not from_path.exists():
+                raise FileNotFoundError(f"from_lang path {from_path} does not exist")
+            with from_path.open("r", encoding="utf-8") as f:
+                lang = json.load(f)
+            l1 = cls_ref.from_dict(lang["1"])
+            l2 = cls_ref.from_dict(lang["2"])
+            if l1_sep is not None:
+                l1.sep = l1_sep
+            if l2_sep is not None:
+                l2.sep = l2_sep
+
+        if extra_vocab is not None:
+            extra_l1, extra_l2 = tuple(extra_vocab)
+            l1.add_tokens(extra_l1)
+            l2.add_tokens(extra_l2)
+
+        return l1, l2
     @classmethod
     def read_data_from_txt(
             cls,
@@ -630,31 +741,6 @@ class Language:
         l.restore_lang(lang['1'])
 
         return X, l
-    def reintify_lang(self) -> None:
-        """Make lang int again"""
-        self.token2index = {k: int(v) for k, v in self.token2index.items()}
-        self.index2token = {int(k): v for k, v in self.index2token.items()}
-    def restore_lang(self, lang: dict) -> None:
-        """Restore the language from a dict"""
-        self.__dict__.update(lang)
-        self.reintify_lang()
-        self.token2index = CustomDict(
-            self.token2index,
-            key_type=str,
-            value_type=int
-        )
-        self.index2token = CustomDict(
-            self.index2token,
-            key_type=int,
-            value_type=str
-        )
-        self.token2count = CustomDict(
-            self.token2count,
-            key_type=str,
-            value_type=int
-        )
-        self._special_tokens = set(self._special_tokens)
-        self._special_ids = set(self._special_ids)
     @staticmethod
     def clear_pattern_field_only(obj: object) -> None:
         """Function to avoid errors when trying to serialize a Pattern object, which is not serializable"""
