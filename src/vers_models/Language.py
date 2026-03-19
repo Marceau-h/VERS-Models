@@ -6,7 +6,7 @@ from collections.abc import Collection, MutableMapping
 from io import StringIO
 from pathlib import Path
 from re import Pattern, compile, escape
-from typing import Tuple, Optional, List, Union, Iterable, Set
+from typing import Any, Tuple, Optional, List, Union, Iterable, Set
 from unicodedata import normalize
 
 import numpy as np
@@ -33,54 +33,78 @@ TEST_PART = TRAIN_DEV_TEST_SPLIT[2]
 DEV_TEST_RATIO = DEV_PART / (DEV_PART + TEST_PART)
 
 
-class CustomDict(MutableMapping, dict):
-    """Custom dict to be able to specify the types of the keys and values and allow some coercion"""
+class CustomDict(dict[Any, Any]):
+    """Dictionary that coerces keys and values to declared types."""
 
-    def __init__(self, *args, key_type: type, value_type: type, **kwargs):
-
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args: Any, key_type: type, value_type: type, **kwargs: Any):
         self.key_type = key_type
         self.value_type = value_type
+        super().__init__()
+        if args or kwargs:
+            self.update(*args, **kwargs)
 
-    def __getitem__(self, key):
-        if not isinstance(key, self.key_type):
-            try:
-                key = self.key_type(key)
-            except Exception as e:
-                raise TypeError(f"Key must be of type {self.key_type}, got {type(key)}") from e
-        return dict.__getitem__(self, key)
+    def _coerce_key(self, key: Any) -> Any:
+        if isinstance(key, self.key_type):
+            return key
+        try:
+            return self.key_type(key)
+        except Exception as e:
+            raise TypeError(f"Key must be of type {self.key_type}, got {type(key)}") from e
 
-    def __setitem__(self, key, value):
-        if not isinstance(key, self.key_type):
-            try:
-                key = self.key_type(key)
-            except Exception as e:
-                raise TypeError(f"Key must be of type {self.key_type}, got {type(key)}") from e
-        if not isinstance(value, self.value_type):
-            try:
-                value = self.value_type(value)
-            except Exception as e:
-                raise TypeError(f"Value must be of type {self.value_type}, got {type(value)}") from e
-        dict.__setitem__(self, key, value)
+    def _coerce_value(self, value: Any) -> Any:
+        if isinstance(value, self.value_type):
+            return value
+        try:
+            return self.value_type(value)
+        except Exception as e:
+            raise TypeError(f"Value must be of type {self.value_type}, got {type(value)}") from e
 
-    def __delitem__(self, key):
-        dict.__delitem__(self, key)
+    def __getitem__(self, key: Any) -> Any:
+        return super().__getitem__(self._coerce_key(key))
 
-    def __iter__(self):
-        return dict.__iter__(self)
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(self._coerce_key(key), self._coerce_value(value))
 
-    def __len__(self):
-        return dict.__len__(self)
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(self._coerce_key(key))
 
-    def __contains__(self, key):
-        if not isinstance(key, self.key_type):
-            try:
-                key = self.key_type(key)
-            except Exception as e:
-                raise TypeError(f"Key must be of type {self.key_type}, got {type(key)}") from e
-        return dict.__contains__(self, key)
+    def __contains__(self, key: object) -> bool:
+        try:
+            coerced = self._coerce_key(key)
+        except TypeError:
+            return False
+        return super().__contains__(coerced)
 
-    def __repr__(self):
+    def get(self, key: Any, default: Any = None) -> Any:
+        try:
+            coerced = self._coerce_key(key)
+        except TypeError:
+            return default
+        return super().get(coerced, default)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        coerced_key = self._coerce_key(key)
+        if coerced_key in self:
+            return super().__getitem__(coerced_key)
+        coerced_val = self._coerce_value(default)
+        super().__setitem__(coerced_key, coerced_val)
+        return coerced_val
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if len(args) > 1:
+            raise TypeError(f"update expected at most 1 arguments, got {len(args)}")
+        if args:
+            other = args[0]
+            items = other.items() if hasattr(other, "items") else other
+            for k, v in items:
+                self[k] = v
+        for k, v in kwargs.items():
+            self[k] = v
+
+    def copy(self) -> "CustomDict":
+        return CustomDict(self, key_type=self.key_type, value_type=self.value_type)
+
+    def __repr__(self) -> str:
         return f"{self.__class__.__name__}<{self.key_type.__name__}, {self.value_type.__name__}>({super().__repr__()})"
 
 
@@ -141,29 +165,22 @@ class Language:
         self.sep: Optional[Union[str, List[str]]] = sep
         self.re_sep: Optional[str] = None
         self.re_sep_compiled: Optional[Pattern] = None
-
     @property
     def special_tokens(self) -> Set[str]:
         return self._special_tokens
-
     @property
     def special_ids(self) -> Set[int]:
         return self._special_ids
-
-
     def itoken(self, index: int) -> str:
         """Function to get the token from the index"""
         return self.index2token.get(index, self.UNK_TOKEN)
-
     def tindex(self, token: str) -> int:
         """Function to get the index from the token"""
         return self.token2index.get(token, self.UNK_ID)
-
     @staticmethod
     def normalize(s: str) -> str:
         """Normalize a string to NFKC form."""
         return normalize('NFKC', s)
-
     def sent_iter(self, sentence: str) -> Collection[str]:
         """Function to iterate over the tokens of a sentence"""
         if self.sep is None:
@@ -185,7 +202,6 @@ class Language:
             return self.re_sep_compiled.split(sentence)
         else:
             raise ValueError("re_sep must be a Pattern object (if defined)")
-
     def sent_uniter(self, sentence: Collection[str]) -> str:
         """Function to unite the tokens of a sentence"""
         if self.sep is None:
@@ -201,11 +217,9 @@ class Language:
             "sep must be a string or a list of strings, "
             "can't concatenate back the sentence with the given sep"
             )
-
     def sent_len(self, sentence: str) -> int:
         """Function to get the length of a sentence"""
         return len(self.sent_iter(sentence))
-
     def add_sentence(self, sentence: str) -> None:
         """Function to add a sentence to the language"""
         sentence = self.normalize(sentence)
@@ -215,7 +229,6 @@ class Language:
             self.add_token(token)
 
         self.max_length = max(self.max_length, len(iterator_))
-
     def add_token(self, token: str) -> None:
         """Function to add a token to the language (if it is not already in it)"""
         if token not in self.token2index:
@@ -225,14 +238,12 @@ class Language:
             self.n_tokens += 1
         else:
             self.token2count[token] += 1
-
     def add_tokens(self, tokens: Iterable[str]) -> None:
         """Takes a list of tokens and adds the ones that were not in the language"""
         _ = [
             self.add_token(token)
             for token in tokens
         ]
-
     def indices_from_sentence(self, sentence: str) -> List[int]:
         """Function to get the indices from a sentence"""
         return (
@@ -241,7 +252,6 @@ class Language:
                 + [self.EOS_ID]
                 + [self.PAD_ID] * (self.max_length - self.sent_len(sentence))
         )
-
     def sentence_from_indices(self, indices: List[int]) -> str:
         """Function to get the sentence from the indices"""
         return self.sent_uniter(
@@ -249,7 +259,6 @@ class Language:
              for index in indices
              if index not in [self.SOS_ID, self.EOS_ID, self.PAD_ID]]
         )
-
     def index2token_sent(self, indices_batch) -> List[List[str]]:
         """Convert a batch of index sequences to token lists, removing special tokens."""
         if isinstance(indices_batch, torch.Tensor):
@@ -270,7 +279,6 @@ class Language:
 
 
         return temp
-
     @classmethod
     def read_data_from_txt(
             cls,
@@ -351,7 +359,6 @@ class Language:
         X = np.array(X)
         y = np.array(y)
         return X, y, l1, l2
-
     @classmethod
     def read_data_from_json(
             cls,
@@ -459,7 +466,6 @@ class Language:
         X = np.array(X)
         y = np.array(y)
         return X, y, l1, l2
-
     @classmethod
     def read_data_from_json_1_lang(
             cls,
@@ -555,7 +561,6 @@ class Language:
         )
         print(len(X), X[0], len(X[0]))
         return X, l
-
     @classmethod
     def load_data(
             cls,
@@ -595,7 +600,6 @@ class Language:
         l2.restore_lang(lang['2'])
 
         return X, y, l1, l2
-
     @classmethod
     def load_data_1_lang(
             cls,
@@ -626,12 +630,10 @@ class Language:
         l.restore_lang(lang['1'])
 
         return X, l
-
     def reintify_lang(self) -> None:
         """Make lang int again"""
         self.token2index = {k: int(v) for k, v in self.token2index.items()}
         self.index2token = {int(k): v for k, v in self.index2token.items()}
-
     def restore_lang(self, lang: dict) -> None:
         """Restore the language from a dict"""
         self.__dict__.update(lang)
@@ -653,7 +655,6 @@ class Language:
         )
         self._special_tokens = set(self._special_tokens)
         self._special_ids = set(self._special_ids)
-
     @staticmethod
     def clear_pattern_field_only(obj: object) -> None:
         """Function to avoid errors when trying to serialize a Pattern object, which is not serializable"""
@@ -661,7 +662,6 @@ class Language:
             return None
         else:
             raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
-
     @classmethod
     def save_data(
             cls,
@@ -699,7 +699,6 @@ class Language:
                 indent=4,
                 default=cls.clear_pattern_field_only
             )
-
     @classmethod
     def save_data_1_lang(
             cls,
