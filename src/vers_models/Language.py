@@ -16,8 +16,6 @@ from sklearn.model_selection import train_test_split
 
 logger = logging.getLogger(__name__)
 
-from typing import List, Optional, Set, Tuple, Union
-
 RANDOM_STATE = 42
 TRAIN_DEV_TEST_SPLIT = (0.7, 0.15, 0.15)
 SHUFFLE = True
@@ -31,12 +29,13 @@ PAD_TOKEN = "<PAD>"
 UNK_ID = 3
 UNK_TOKEN = "<UNK>"
 
-
-assert .999 < sum(TRAIN_DEV_TEST_SPLIT) < 1.001, f"TRAIN_DEV_TEST_SPLIT must sum to 1, got {sum(TRAIN_DEV_TEST_SPLIT)}"
+assert 0.999 < sum(TRAIN_DEV_TEST_SPLIT) < 1.001, (
+    f"TRAIN_DEV_TEST_SPLIT must sum to 1, got {sum(TRAIN_DEV_TEST_SPLIT)}"
+)
 TRAIN_PART = TRAIN_DEV_TEST_SPLIT[0]
 DEV_PART = TRAIN_DEV_TEST_SPLIT[1]
 TEST_PART = TRAIN_DEV_TEST_SPLIT[2]
-DEV_TEST_RATIO = DEV_PART / (DEV_PART + TEST_PART)
+DEV_TEST_RATIO = TEST_PART / (DEV_PART + TEST_PART)
 
 
 class CustomDict(dict[Any, Any]):
@@ -178,6 +177,7 @@ class Language:
         self.re_sep: str | None = None
         self.re_sep_compiled: Pattern[str] | None = None
         self.sep = sep
+
     @property
     def sep(self) -> str | list[str] | None:
         return self._sep
@@ -196,20 +196,26 @@ class Language:
             self.re_sep_compiled = compile(self.re_sep)
         else:
             raise ValueError("sep must be None, a string, or a list of strings")
+
     @property
     def special_tokens(self) -> set[str]:
         return self._special_tokens
+
     @property
     def special_ids(self) -> set[int]:
         return self._special_ids
+
     def itoken(self, index: int) -> str:
         return self.index2token.get(index, self.UNK_TOKEN)
+
     def tindex(self, token: str) -> int:
         return self.token2index.get(token, self.UNK_ID)
+
     @staticmethod
     def normalize(s: str) -> str:
         """Normalize to NFKC so composed and decomposed forms share the same codepoints."""
         return normalize("NFKC", s)
+
     def sent_iter(self, sentence: str) -> list[str]:
         normalized = self.normalize(sentence)
         if self._sep is None:
@@ -223,6 +229,7 @@ class Language:
                 self.re_sep_compiled = compile(self.re_sep)
             return self.re_sep_compiled.split(normalized)
         raise ValueError("sep must be None, a string, or a list of strings")
+
     def sent_uniter(self, sentence: Collection[str]) -> str:
         if self._sep is None:
             return "".join(sentence)
@@ -231,13 +238,16 @@ class Language:
         if isinstance(self._sep, list):
             return self._sep[0].join(sentence)
         raise ValueError("sep must be None, a string, or a list of strings")
+
     def sent_len(self, sentence: str) -> int:
         return len(self.sent_iter(sentence))
+
     def add_sentence(self, sentence: str) -> None:
         tokens = self.sent_iter(sentence)
         for token in tokens:
             self.add_token(token)
         self.max_length = max(self.max_length, len(tokens))
+
     def add_token(self, token: str) -> None:
         if token not in self.token2index:
             self.token2index[token] = self.n_tokens
@@ -246,15 +256,18 @@ class Language:
             self.n_tokens += 1
         else:
             self.token2count[token] = self.token2count.get(token, 0) + 1
+
     def add_tokens(self, tokens: Iterable[str]) -> None:
         for token in tokens:
             self.add_token(token)
+
     def encode_sentence(self, sentence: str, max_length: int | None = None) -> list[int]:
         """Encode a sentence as [SOS_ID, ..., EOS_ID] without trailing padding."""
         tokens = self.sent_iter(sentence)
         if max_length is not None:
             tokens = tokens[:max_length]
         return [self.SOS_ID] + [self.tindex(token) for token in tokens] + [self.EOS_ID]
+
     def indices_from_sentence(self, sentence: str, truncate: bool = False) -> list[int]:
         """Encode a sentence with SOS, EOS, and right-padding up to max_length."""
         tokens = self.sent_iter(sentence)
@@ -267,10 +280,12 @@ class Language:
             + [self.EOS_ID]
             + [self.PAD_ID] * pad_count
         )
+
     def sentence_from_indices(self, indices: Iterable[int]) -> str:
         """Decode a sequence of token IDs into a string, omitting SOS/EOS/PAD."""
         skip = {self.SOS_ID, self.EOS_ID, self.PAD_ID}
         return self.sent_uniter([self.itoken(int(index)) for index in indices if int(index) not in skip])
+
     def index2token_sent(self, indices_batch: np.ndarray | torch.Tensor | list[list[int]]) -> list[list[str]]:
         """Convert a batch of index sequences to token lists, removing PAD tokens."""
         if isinstance(indices_batch, torch.Tensor):
@@ -287,6 +302,7 @@ class Language:
             [self.itoken(int(idx)) for idx in row if int(idx) != self.PAD_ID]
             for row in indices
         ]
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize Language state without mutating self."""
         return {
@@ -301,11 +317,13 @@ class Language:
             "sep": list(self._sep) if isinstance(self._sep, list) else self._sep,
             "re_sep": self.re_sep,
         }
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Language":
         lang = cls(data.get("name", "1"))
         lang.restore_lang(data)
         return lang
+
     def reintify_lang(self) -> None:
         self.token2index = CustomDict(
             {k: int(v) for k, v in self.token2index.items()},
@@ -317,6 +335,7 @@ class Language:
             key_type=int,
             value_type=str,
         )
+
     def restore_lang(self, lang: dict[str, Any]) -> None:
         self.name = str(lang.get("name", self.name))
         self.token2index = CustomDict(
@@ -360,6 +379,7 @@ class Language:
         if isinstance(self._sep, list) and self.re_sep_compiled is None and lang.get("re_sep"):
             self.re_sep = lang["re_sep"]
             self.re_sep_compiled = compile(self.re_sep)
+
     @staticmethod
     def _init_languages_pair(
         cls_ref: type["Language"],
@@ -390,602 +410,378 @@ class Language:
             l2.add_tokens(extra_l2)
 
         return l1, l2
+
     @classmethod
     def read_data_from_txt(
-            cls,
-            data_path: Union[str, Path],
-            max_length=75,
-            l1_sep: Optional[str] = None,
-            l2_sep: Optional[str] = " | ",
-            pairs_sep: str = "\t",
-            instance_sep: str = "\n",
-            from_lang: Optional[Path] = None,
-            extra_vocab: Optional[Iterable[Iterable[str]]] = None,
-    ) -> Tuple[np.array, np.array, "Language", "Language"]:
-        """Function to read data from a txt file"""
-        if isinstance(data_path, str):
-            data_path = Path(data_path)
-        elif not isinstance(data_path, Path):
-            raise ValueError("data_path must be a string or a Path object")
+        cls,
+        data_path: str | Path,
+        max_length: int = 75,
+        l1_sep: str | list[str] | None = None,
+        l2_sep: str | list[str] | None = " | ",
+        pairs_sep: str = "\t",
+        instance_sep: str = "\n",
+        from_lang: str | Path | None = None,
+        extra_vocab: Iterable[Iterable[str]] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, "Language", "Language"]:
+        """Read parallel text pairs from a delimited text file and encode into arrays."""
+        data_path = Path(data_path)
+        if not data_path.exists():
+            raise FileNotFoundError(f"Data path {data_path} does not exist")
 
-        assert data_path.exists(), f"Data path {data_path} does not exist"
-
-        with data_path.open("r") as f:
+        with data_path.open("r", encoding="utf-8") as f:
             iterable = f if instance_sep == "\n" else f.read().split(instance_sep)
-            pairs = [cls.normalize(elem.strip()).split(pairs_sep) for elem in iterable if elem.strip()]
+            raw_pairs = []
+            for idx, elem in enumerate(iterable, start=1):
+                stripped = cls.normalize(elem.strip())
+                if not stripped:
+                    continue
+                parts = stripped.split(pairs_sep)
+                if len(parts) != 2:
+                    raise ValueError(
+                        f"Expected 2 fields separated by {pairs_sep!r} at record {idx} in {data_path}, "
+                        f"got {len(parts)}"
+                    )
+                raw_pairs.append((parts[0].strip(), parts[1].strip()))
+
+        l1, l2 = cls._init_languages_pair(cls, l1_sep, l2_sep, from_lang, extra_vocab)
 
         pairs = [
-            (
-                p0, p1
-            )
-            for p0, p1 in pairs
-            if 0 < len(p0) <= max_length
-               and 0 < len(p1) <= max_length
+            (p0, p1)
+            for p0, p1 in raw_pairs
+            if 0 < l1.sent_len(p0) <= max_length and 0 < l2.sent_len(p1) <= max_length
         ]
+        if not pairs:
+            raise ValueError(f"No valid pairs found in {data_path} with max_length={max_length}")
 
-        if from_lang is None:
-            l1 = cls('1', sep=l1_sep)
-            l2 = cls('2', sep=l2_sep)
-        else:
-            with open(from_lang, 'r') as f:
-                lang = json.load(f)
+        for p0, p1 in pairs:
+            l1.add_sentence(p0)
+            l2.add_sentence(p1)
 
-            l1 = cls('1')
-            l2 = cls('2')
+        X = np.array([l1.indices_from_sentence(p0) for p0, _ in pairs], dtype=np.int64)
+        y = np.array([l2.indices_from_sentence(p1) for _, p1 in pairs], dtype=np.int64)
 
-            l1.restore_lang(lang['1'])
-            l2.restore_lang(lang['2'])
-
-            l1.sep = l1_sep
-            l2.sep = l2_sep
-
-        if extra_vocab is not None:
-            l1.add_tokens(extra_vocab[0])
-            l2.add_tokens(extra_vocab[1])
-
-        for pair in pairs:
-            l1.add_sentence(pair[0])
-            l2.add_sentence(pair[1])
-
-        X, y = zip(
-            *[
-                (
-                    [cls.SOS_ID] +
-                    [
-                        l1.token2index[token] for token in l1.sent_iter(pair0)
-                    ] + [cls.EOS_ID] + [cls.PAD_ID] * (l1.max_length - l1.sent_len(pair0)),
-                    [cls.SOS_ID] +
-                    [
-                        l2.token2index[token] for token in l2.sent_iter(pair1)
-                    ] + [cls.EOS_ID] + [cls.PAD_ID] * (l2.max_length - l2.sent_len(pair1))
-                )
-                for pair0, pair1 in pairs
-            ]
-        )
-
-        print(len(X), len(y))
-        print(X[0], y[0])
-        print(len(X[0]), len(y[0]))
-
-        X = np.array(X)
-        y = np.array(y)
+        logger.info("Loaded %d pairs from %s (X=%s, y=%s)", len(pairs), data_path, X.shape, y.shape)
         return X, y, l1, l2
+
     @classmethod
     def read_data_from_json(
-            cls,
-            data_path: Union[str, Path],
-            max_length=1000,
-            l1_sep=None,
-            l2_sep=None,
-            from_lang: Optional[Path] = None,
-            extra_vocab: Optional[Iterable[Collection[str]]] = None,
-    ) -> Tuple[np.array, np.array, "Language", "Language"]:
-        """Function to read data from a json file"""
-        if isinstance(data_path, str):
-            data_path = Path(data_path)
-        elif not isinstance(data_path, Path):
-            raise ValueError("data_path must be a string or a Path object")
+        cls,
+        data_path: str | Path,
+        max_length: int = 1000,
+        l1_sep: str | list[str] | None = None,
+        l2_sep: str | list[str] | None = None,
+        from_lang: str | Path | None = None,
+        extra_vocab: Iterable[Collection[str]] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, "Language", "Language"]:
+        """Read parallel text pairs from a JSON dict or list of {input, output} objects."""
+        data_path = Path(data_path)
+        if not data_path.exists():
+            raise FileNotFoundError(f"Data path {data_path} does not exist")
 
-        assert data_path.exists(), f"Data path {data_path} does not exist"
+        with data_path.open("r", encoding="utf-8") as f:
+            raw_data = json.load(f)
 
-        with data_path.open("r") as f:
-            pairs = json.load(f)
+        l1, l2 = cls._init_languages_pair(cls, l1_sep, l2_sep, from_lang, extra_vocab)
 
-        if from_lang is None:
-            l1 = cls('1', sep=l1_sep)
-            l2 = cls('2', sep=l2_sep)
+        if isinstance(raw_data, dict):
+            candidates = [(cls.normalize(e.strip()), cls.normalize(k.strip())) for k, v in raw_data.items() for e in v]
+        elif isinstance(raw_data, list):
+            candidates = [
+                (cls.normalize(e["input"].strip()), cls.normalize(e["output"].strip()))
+                for e in raw_data
+            ]
         else:
-            with open(from_lang, 'r') as f:
-                lang = json.load(f)
-
-            l1 = cls('1')
-            l2 = cls('2')
-
-            l1.restore_lang(lang['1'])
-            l2.restore_lang(lang['2'])
-
-            l1.sep = l1_sep
-            l2.sep = l2_sep
-
-        if extra_vocab is not None:
-            for token in extra_vocab[0]:
-                l1.add_token(token)
-
-            for token in extra_vocab[1]:
-                l2.add_token(token)
-
-        if isinstance(pairs, dict):
-            pairs = [
-                (
-                    e.strip(), k.strip()
-                )
-                for k, v in pairs.items()
-                for e in v
-                if 0 < l2.sent_len(k) <= max_length
-                and 0 < l1.sent_len(e) <= max_length
-            ]
-        elif isinstance(pairs, list):
-            pairs = [
-                (
-                    e["input"].strip(), e["output"].strip()
-                )
-                for e in pairs
-                if 0 < l1.sent_len(e["input"]) <= max_length
-                and 0 < l2.sent_len(e["output"]) <= max_length
-            ]
+            raise ValueError(f"JSON data must be a dict or a list of dicts, got {type(raw_data).__name__}")
 
         pairs = [
-            (
-                e_1, e_2
-            )
-            for e_1, e_2 in pairs
-            if e_1 and e_2
+            (e1, e2)
+            for e1, e2 in candidates
+            if e1 and e2 and 0 < l1.sent_len(e1) <= max_length and 0 < l2.sent_len(e2) <= max_length
         ]
+        if not pairs:
+            raise ValueError(f"No valid pairs found in {data_path} with max_length={max_length}")
 
-        lens = [l1.sent_len(pair[0]) for pair in pairs]
-        print(len(lens), min(lens), max(lens), sum(lens) / len(lens))
-        lens2 = [l2.sent_len(pair[1]) for pair in pairs]
-        print(len(lens2), min(lens2), max(lens2), sum(lens2) / len(lens2))
+        for p0, p1 in pairs:
+            l1.add_sentence(p0)
+            l2.add_sentence(p1)
 
-        for pair in pairs:
-            l1.add_sentence(pair[0])
-            l2.add_sentence(pair[1])
+        X = np.array([l1.indices_from_sentence(p0) for p0, _ in pairs], dtype=np.int64)
+        y = np.array([l2.indices_from_sentence(p1) for _, p1 in pairs], dtype=np.int64)
 
-        print("L1", l1.token2index)
-        print("L2", l2.token2index)
-
-        X, y = zip(
-            *[
-                (
-                    [cls.SOS_ID] +
-                    [
-                        l1.token2index[token] for token in l1.sent_iter(pair0)
-                    ] + [cls.EOS_ID] + [cls.PAD_ID] * (l1.max_length - l1.sent_len(pair0)),
-                    [cls.SOS_ID] +
-                    [
-                        l2.token2index[token] for token in l2.sent_iter(pair1)
-                    ] + [cls.EOS_ID] + [cls.PAD_ID] * (l2.max_length - l2.sent_len(pair1))
-                )
-                for pair0, pair1 in pairs
-            ]
-        )
-
-        print(len(X), len(y))
-        print(X[0], y[0])
-        print(len(X[0]), len(y[0]))
-
-        X = np.array(X)
-        y = np.array(y)
+        logger.info("Loaded %d JSON pairs from %s (X=%s, y=%s)", len(pairs), data_path, X.shape, y.shape)
         return X, y, l1, l2
+
     @classmethod
     def read_data_from_json_1_lang(
-            cls,
-            data_path: Union[str, Path],
-            max_length: int = 1000,
-            l_sep: Optional[str] = None,
-            which_lang: Optional[int] = None,
-            from_lang: Optional[Path] = None,
-            extra_vocab: Optional[Collection[str]] = None,
-    ) -> Tuple[np.array, "Language"]:
-        """Function to read data from a json file for an autoencoder"""
-        if isinstance(data_path, str):
-            data_path = Path(data_path)
-        elif not isinstance(data_path, Path):
-            raise ValueError("data_path must be a string or a Path object")
+        cls,
+        data_path: str | Path,
+        max_length: int = 1000,
+        l_sep: str | list[str] | None = None,
+        which_lang: int | None = None,
+        from_lang: str | Path | None = None,
+        extra_vocab: Collection[str] | None = None,
+    ) -> tuple[np.ndarray, "Language"]:
+        """Read single-language sequences from JSON for autoencoder training."""
+        data_path = Path(data_path)
+        if not data_path.exists():
+            raise FileNotFoundError(f"Data path {data_path} does not exist")
 
-        assert data_path.exists(), f"Data path {data_path} does not exist"
-
-        with data_path.open("r") as f:
-            pairs = json.load(f)
+        with data_path.open("r", encoding="utf-8") as f:
+            raw_data = json.load(f)
 
         if from_lang is None:
-            l = cls('1', sep=l_sep)
+            lang = cls("1", sep=l_sep)
         else:
-            with open(from_lang, 'r') as f:
-                lang = json.load(f)
-
-            l = cls('1')
-            l.restore_lang(lang['1'])
-            l.sep = l_sep
+            from_path = Path(from_lang)
+            if not from_path.exists():
+                raise FileNotFoundError(f"from_lang path {from_path} does not exist")
+            with from_path.open("r", encoding="utf-8") as f:
+                saved = json.load(f)
+            lang = cls.from_dict(saved["1"])
+            if l_sep is not None:
+                lang.sep = l_sep
 
         if extra_vocab is not None:
-            for token in extra_vocab:
-                l.add_token(token)
+            lang.add_tokens(extra_vocab)
 
-        if which_lang is not None:
-            assert which_lang in {1, 2}, "which_lang must be 1 or 2"
-            if isinstance(pairs, dict):
-                single = [
-                    (
-                        e.strip() if which_lang == 1 else k.strip()
-                    )
-                    for k, v in pairs.items()
-                    for e in v
-                    if 0 < l.sent_len(e if which_lang == 1 else k) <= max_length
-                ]
-            elif isinstance(pairs, list):
-                single = [
-                    (
-                        e["input"].strip() if which_lang == 1 else e["output"].strip()
-                    )
-                    for e in pairs
-                    if 0 < l.sent_len(e["input"] if which_lang == 1 else e["output"]) <= max_length
-                ]
-            else:
-                raise ValueError("pairs must be a dict or a list of dicts")
+        if which_lang is not None and which_lang not in {1, 2}:
+            raise ValueError("which_lang must be 1, 2, or None")
+
+        use_second = which_lang == 2
+        if isinstance(raw_data, dict):
+            candidates = [
+                cls.normalize((k if use_second else e).strip())
+                for k, v in raw_data.items()
+                for e in v
+            ]
+        elif isinstance(raw_data, list):
+            key = "output" if use_second else "input"
+            candidates = [cls.normalize(e[key].strip()) for e in raw_data]
         else:
-            if isinstance(pairs, dict):
-                single = [
-                    e.strip() for k, v in pairs.items() for e in v
-                    if 0 < l.sent_len(e) <= max_length
-                ]
-            elif isinstance(pairs, list):
-                single = [
-                    e["input"].strip() for e in pairs
-                    if 0 < l.sent_len(e["input"]) <= max_length
-                ]
-            else:
-                raise ValueError("pairs must be a dict or a list of dicts")
-        single = [
-            e for e in single
-            if e and 0 < l.sent_len(e) <= max_length
-        ]
+            raise ValueError(f"JSON data must be a dict or a list of dicts, got {type(raw_data).__name__}")
+
+        single = [s for s in candidates if s and 0 < lang.sent_len(s) <= max_length]
+        if not single:
+            raise ValueError(f"No valid sequences found in {data_path} with max_length={max_length}")
 
         for sentence in single:
-            l.add_sentence(sentence)
+            lang.add_sentence(sentence)
 
-        print("L", l.token2index)
-        print("count", l.token2count)
-        print("Max length", l.max_length)
+        X = np.array([lang.indices_from_sentence(sentence) for sentence in single], dtype=np.int64)
+        logger.info("Loaded %d single-language sequences from %s (X=%s)", len(single), data_path, X.shape)
+        return X, lang
 
+    @classmethod
+    def load_languages(cls, lang_path: str | Path) -> tuple["Language", "Language"]:
+        """Load only the input and output Language objects from lang.json."""
+        path = Path(lang_path)
+        lang_file = path / "lang.json" if path.is_dir() else path
+        if not lang_file.exists():
+            raise FileNotFoundError(f"Language path {lang_file} does not exist")
 
-        X = np.array(
-            [
-                [cls.SOS_ID] +
-                [
-                    l.token2index[token] for token in l.sent_iter(sentence)
-                ] + [cls.EOS_ID] + [cls.PAD_ID] * (l.max_length - l.sent_len(sentence))
+        with lang_file.open("r", encoding="utf-8") as f:
+            lang = json.load(f)
 
-                for sentence in single
-            ]
+        return cls.from_dict(lang["1"]), cls.from_dict(lang["2"])
 
-        )
-        print(len(X), X[0], len(X[0]))
-        return X, l
+    @classmethod
+    def load_language_1_lang(cls, lang_path: str | Path) -> "Language":
+        """Load only the single Language object from lang.json."""
+        path = Path(lang_path)
+        lang_file = path / "lang.json" if path.is_dir() else path
+        if not lang_file.exists():
+            raise FileNotFoundError(f"Language path {lang_file} does not exist")
+
+        with lang_file.open("r", encoding="utf-8") as f:
+            lang = json.load(f)
+
+        return cls.from_dict(lang["1"])
+
     @classmethod
     def load_data(
-            cls,
-            X_path: Union[str, Path],
-            y_path: Union[str, Path],
-            lang_path: Union[str, Path],
-    ) -> Tuple[np.array, np.array, "Language", "Language"]:
-        """Loads back the data from the files"""
-        if isinstance(X_path, str):
-            X_path = Path(X_path)
-        elif not isinstance(X_path, Path):
-            raise ValueError("X_path must be a string or a Path object")
+        cls,
+        X_path: str | Path,
+        y_path: str | Path,
+        lang_path: str | Path,
+    ) -> tuple[np.ndarray, np.ndarray, "Language", "Language"]:
+        x_p = Path(X_path)
+        y_p = Path(y_path)
+        l_p = Path(lang_path)
 
-        if isinstance(y_path, str):
-            y_path = Path(y_path)
-        elif not isinstance(y_path, Path):
-            raise ValueError("y_path must be a string or a Path object")
+        if not x_p.exists():
+            raise FileNotFoundError(f"X path {x_p} does not exist")
+        if not y_p.exists():
+            raise FileNotFoundError(f"y path {y_p} does not exist")
 
-        if isinstance(lang_path, str):
-            lang_path = Path(lang_path)
-        elif not isinstance(lang_path, Path):
-            raise ValueError("lang_path must be a string or a Path object")
-
-        assert X_path.exists(), f"X path {X_path} does not exist"
-        assert y_path.exists(), f"y path {y_path} does not exist"
-        assert lang_path.exists(), f"Language path {lang_path} does not exist"
-
-        X, y = np.load(X_path), np.load(y_path)
-
-        with open(lang_path, 'r') as f:
-            lang = json.load(f)
-
-        l1 = cls('1')
-        l2 = cls('2')
-
-        l1.restore_lang(lang['1'])
-        l2.restore_lang(lang['2'])
-
+        X, y = np.load(x_p), np.load(y_p)
+        l1, l2 = cls.load_languages(l_p)
         return X, y, l1, l2
+
     @classmethod
     def load_data_1_lang(
-            cls,
-            X_path: Union[str, Path],
-            lang_path: Union[str, Path],
-    ) -> Tuple[np.array, "Language"]:
-        """Loads back the data from the files"""
-        if isinstance(X_path, str):
-            X_path = Path(X_path)
-        elif not isinstance(X_path, Path):
-            raise ValueError("X_path must be a string or a Path object")
+        cls,
+        X_path: str | Path,
+        lang_path: str | Path,
+    ) -> tuple[np.ndarray, "Language"]:
+        x_p = Path(X_path)
+        l_p = Path(lang_path)
 
-        if isinstance(lang_path, str):
-            lang_path = Path(lang_path)
-        elif not isinstance(lang_path, Path):
-            raise ValueError("lang_path must be a string or a Path object")
+        if not x_p.exists():
+            raise FileNotFoundError(f"X path {x_p} does not exist")
 
-        assert X_path.exists(), f"X path {X_path} does not exist"
-        assert lang_path.exists(), f"Language path {lang_path} does not exist"
+        X = np.load(x_p)
+        l1 = cls.load_language_1_lang(l_p)
+        return X, l1
 
-        X = np.load(X_path)
-
-        with open(lang_path, 'r') as f:
-            lang = json.load(f)
-
-        l = cls('1')
-
-        l.restore_lang(lang['1'])
-
-        return X, l
     @staticmethod
     def clear_pattern_field_only(obj: object) -> None:
-        """Function to avoid errors when trying to serialize a Pattern object, which is not serializable"""
         if isinstance(obj, Pattern):
-            return None
-        else:
-            raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
+            return
+        raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
+
     @classmethod
     def save_data(
-            cls,
-            X: np.array,
-            y: np.array,
-            l1: "Language",
-            l2: "Language",
-            lang_path: Union[str, Path],
-            overwrite: bool = False,
+        cls,
+        X: np.ndarray,
+        y: np.ndarray,
+        l1: "Language",
+        l2: "Language",
+        lang_path: str | Path,
+        overwrite: bool = False,
     ) -> None:
-        """Save the data to the files"""
-        assert isinstance(lang_path, Path), f"lang_path must be a string or a Path object"
+        target = Path(lang_path)
         try:
-            lang_path.mkdir(parents=True, exist_ok=overwrite)
-        except FileExistsError:
+            target.mkdir(parents=True, exist_ok=overwrite)
+        except FileExistsError as e:
             if not overwrite:
                 raise FileExistsError(
-                    f"Directory {lang_path} already exists,"
-                    "please provide a different path or set overwrite to True"
-                    )
+                    f"Directory {target} already exists; provide a different path or set overwrite=True"
+                ) from e
 
-        np.save(lang_path / 'X.npy', X)
-        np.save(lang_path / 'y.npy', y)
+        np.save(target / "X.npy", X)
+        np.save(target / "y.npy", y)
+        with (target / "lang.json").open("w", encoding="utf-8") as f:
+            json.dump({"1": l1.to_dict(), "2": l2.to_dict()}, f, ensure_ascii=False, indent=4)
 
-        l1._special_ids = list(l1._special_ids)
-        l2._special_ids = list(l2._special_ids)
-        l1._special_tokens = list(l1._special_tokens)
-        l2._special_tokens = list(l2._special_tokens)
-
-        with open(lang_path / 'lang.json', 'w') as f:
-            json.dump(
-                {'1': l1.__dict__, '2': l2.__dict__},
-                f,
-                ensure_ascii=False,
-                indent=4,
-                default=cls.clear_pattern_field_only
-            )
     @classmethod
     def save_data_1_lang(
-            cls,
-            X: np.array,
-            l1: "Language",
-            lang_path: Union[str, Path],
-            overwrite: bool = False,
+        cls,
+        X: np.ndarray,
+        l1: "Language",
+        lang_path: str | Path,
+        overwrite: bool = False,
     ) -> None:
-        """Save the data to the files for a single language (autoencoder)"""
-        assert isinstance(lang_path, Path), f"lang_path must be a string or a Path object"
+        target = Path(lang_path)
         try:
-            lang_path.mkdir(parents=True, exist_ok=overwrite)
-        except FileExistsError:
+            target.mkdir(parents=True, exist_ok=overwrite)
+        except FileExistsError as e:
             if not overwrite:
                 raise FileExistsError(
-                    f"Directory {lang_path} already exists,"
-                    "please provide a different path or set overwrite to True"
-                    )
+                    f"Directory {target} already exists; provide a different path or set overwrite=True"
+                ) from e
 
-        np.save(lang_path / 'X.npy', X)
-
-        with open(lang_path / 'lang.json', 'w') as f:
-            json.dump(
-                {'1': l1.__dict__},
-                f,
-                ensure_ascii=False,
-                indent=4,
-                default=cls.clear_pattern_field_only
-            )
+        np.save(target / "X.npy", X)
+        with (target / "lang.json").open("w", encoding="utf-8") as f:
+            json.dump({"1": l1.to_dict()}, f, ensure_ascii=False, indent=4)
 
 
 def read_data(
-        lang_path: Union[str, Path]
-) -> Tuple[np.array, np.array, np.array, np.array, np.array, np.array, Language, Language]:
-    """Reads the data from the files"""
-    assert .999 < sum(TRAIN_DEV_TEST_SPLIT) < 1.001, \
+    lang_path: str | Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Language, Language]:
+    """Load parallel dataset and deterministically split into train/dev/test."""
+    assert 0.999 < sum(TRAIN_DEV_TEST_SPLIT) < 1.001, (
         f"TRAIN_DEV_TEST_SPLIT must sum to 1, got {sum(TRAIN_DEV_TEST_SPLIT)}"
+    )
 
-    assert isinstance(lang_path, Path), f"lang_path must be a string or a Path object"
-    assert lang_path.exists(), f"Language path {lang_path} does not exist, please provide a valid path"
+    path = Path(lang_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Language path {path} does not exist")
 
-    x_path = lang_path / 'X.npy'
-    y_path = lang_path / 'y.npy'
-    l_path = lang_path / 'lang.json'
-
-    assert x_path.exists(), f"X path {x_path} does not exist"
-    assert y_path.exists(), f"y path {y_path} does not exist"
-    assert l_path.exists(), f"Language path {l_path} does not exist"
-
-    X, y, lang_input, lang_output = Language.load_data(x_path, y_path, l_path)
+    X, y, lang_input, lang_output = Language.load_data(path / "X.npy", path / "y.npy", path / "lang.json")
     X_train, X_dev_test, y_train, y_dev_test = train_test_split(
         X,
         y,
         test_size=1 - TRAIN_PART,
         random_state=RANDOM_STATE,
-        shuffle=SHUFFLE
+        shuffle=SHUFFLE,
     )
     X_dev, X_test, y_dev, y_test = train_test_split(
         X_dev_test,
         y_dev_test,
         test_size=DEV_TEST_RATIO,
         random_state=RANDOM_STATE,
-        shuffle=SHUFFLE
+        shuffle=SHUFFLE,
     )
 
     return X_train, X_dev, X_test, y_train, y_dev, y_test, lang_input, lang_output
 
 
 def read_data_1_lang(
-        lang_path: Union[str, Path]
-) -> Tuple[np.array, np.array, np.array, Language]:
-    """Reads the data from the files for a single language (autoencoder)"""
-    assert isinstance(lang_path, Path), f"lang_path must be a string or a Path object"
-    assert lang_path.exists(), f"Language path {lang_path} does not exist, please provide a valid path"
+    lang_path: str | Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Language]:
+    """Load single-language dataset and deterministically split into train/dev/test."""
+    path = Path(lang_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Language path {path} does not exist")
 
-    x_path = lang_path / 'X.npy'
-    l_path = lang_path / 'lang.json'
-
-    assert x_path.exists(), f"X path {x_path} does not exist"
-    assert l_path.exists(), f"Language path {l_path} does not exist"
-
-    X, lang_input = Language.load_data_1_lang(x_path, l_path)
-
+    X, lang_input = Language.load_data_1_lang(path / "X.npy", path / "lang.json")
     X_train, X_dev_test = train_test_split(
         X,
         test_size=1 - TRAIN_PART,
         random_state=RANDOM_STATE,
-        shuffle=SHUFFLE
+        shuffle=SHUFFLE,
     )
-
     X_dev, X_test = train_test_split(
         X_dev_test,
         test_size=DEV_TEST_RATIO,
         random_state=RANDOM_STATE,
-        shuffle=SHUFFLE
+        shuffle=SHUFFLE,
     )
 
     return X_train, X_dev, X_test, lang_input
 
 
 def extract_test_data(
-        x_path: Union[str, Path] = 'X.npy',
-        y_path: Union[str, Path] = 'y.npy',
-        lang_path: Union[str, Path] = 'lang.json',
-        test_save_path: Optional[Union[str, Path]] = None
-) -> Optional[str]:
-    X_train, X_dev, X_test, y_train, y_dev, y_test, lang_input, lang_output = read_data(x_path, y_path, lang_path)
+    lang_path: str | Path = ".",
+    test_save_path: str | Path | None = None,
+) -> str | None:
+    """Export the test split of a parallel language directory to a tab-separated file or string."""
+    _, _, X_test, _, _, y_test, lang_input, lang_output = read_data(lang_path)
 
     if test_save_path is not None:
-        if isinstance(test_save_path, str):
-            test_save_path = Path(test_save_path)
-        elif not isinstance(test_save_path, Path):
-            raise ValueError("test_save_path must be a string or a Path object")
+        save_path = Path(test_save_path)
+        with save_path.open(mode="w", encoding="utf-8") as out_file:
+            for i in range(len(X_test)):
+                out_file.write(
+                    f"{lang_input.sentence_from_indices(X_test[i])}\t"
+                    f"{lang_output.sentence_from_indices(y_test[i])}\n"
+                )
+        return None
 
-        buf = test_save_path.open(mode="w", encoding="utf-8")
-    else:
-        buf = StringIO()
-
+    out_buf = StringIO()
     for i in range(len(X_test)):
-        buf.write(f"{lang_input.sentence_from_indices(X_test[i])}\t{lang_output.sentence_from_indices(y_test[i])}\n")
-
-    if isinstance(buf, StringIO):
-        return buf.getvalue()
-
-    buf.close()
-    return None
+        out_buf.write(
+            f"{lang_input.sentence_from_indices(X_test[i])}\t"
+            f"{lang_output.sentence_from_indices(y_test[i])}\n"
+        )
+    return out_buf.getvalue()
 
 
 def extract_test_data_1_lang(
-        lang_path: Union[str, Path] = 'lang.json',
-        test_save_path: Optional[Union[str, Path]] = None
-) -> Optional[str]:
-    X_train, X_dev, X_test, lang_input = read_data_1_lang(lang_path)
+    lang_path: str | Path = ".",
+    test_save_path: str | Path | None = None,
+) -> str | None:
+    """Export the test split of a single-language directory to a text file or string."""
+    _, _, X_test, lang_input = read_data_1_lang(lang_path)
 
     if test_save_path is not None:
-        if isinstance(test_save_path, str):
-            test_save_path = Path(test_save_path)
-        elif not isinstance(test_save_path, Path):
-            raise ValueError("test_save_path must be a string or a Path object")
+        save_path = Path(test_save_path)
+        with save_path.open(mode="w", encoding="utf-8") as out_file:
+            for i in range(len(X_test)):
+                out_file.write(f"{lang_input.sentence_from_indices(X_test[i])}\n")
+        return None
 
-        buf = test_save_path.open(mode="w", encoding="utf-8")
-    else:
-        buf = StringIO()
-
+    out_buf = StringIO()
     for i in range(len(X_test)):
-        buf.write(f"{lang_input.sentence_from_indices(X_test[i])}\n")
-
-    if isinstance(buf, StringIO):
-        return buf.getvalue()
-
-    buf.close()
-    return None
-
-
-if __name__ == '__main__':
-    pass
-
-    from vers_models import BaseModel
-
-    max_lenth = 280
-    input_sep = None
-    l2_sep = "-"
-    json_ = True
-    lang_input = Path("../../data_metrique_strophe.json")
-
-    vocabulary = {
-        *{
-            f"{i}F": i for i in range(1, 21)
-        }
-        , *{
-            f"{i}M": i for i in range(1, 21)
-        }
-    }
-    vocabulary = sorted(vocabulary, key=lambda x: int(x[:-1]) if x[-1] in {'F', 'M'} else 0)
-
-    (
-        root_dir,
-        relative_to_root,
-        lang_root,
-        eval_root,
-        errors_root,
-        logs_root,
-        checkpoints_root,
-        configs_root,
-        model_root
-    ) = BaseModel.solve_paths()
-
-
-    X, y, l1, l2 = Language.read_data_from_json(
-        data_path=lang_input,
-        max_length=max_lenth,
-        l1_sep=input_sep,
-        l2_sep=l2_sep,
-        extra_vocab=([], vocabulary),
-    )
-
-    Language.save_data(
-        X,
-        y,
-        l1,
-        l2,
-        lang_path=lang_root / "metrique_strophe_2",
-        overwrite=True
-    )
+        out_buf.write(f"{lang_input.sentence_from_indices(X_test[i])}\n")
+    return out_buf.getvalue()
