@@ -2,35 +2,47 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import json
-from contextlib import suppress
+import logging
+import math
+import os
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterable
+from contextlib import suppress
 from datetime import datetime
+from importlib import resources
 from pathlib import Path
-from typing import Optional, Any, Set, Union, Iterable, Type
+from typing import Any, ClassVar, Self
 
 import torch
 from numpy import ndarray
-from torch import nn, Tensor
+from torch import Tensor, nn
 from torch.cuda import is_available
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader
+from tqdm import trange
 
 try:
     from ..Language import Language
 except ImportError:
     from vers_models.Language import Language
 
-torch.backends.cudnn.allow_tf32 = True
-torch.backends.cuda.matmul.allow_tf32 = True
+logger = logging.getLogger(__name__)
+
+
+from typing import Optional, Set, Type, Union
+
 
 class InvalidConfigError(Exception):
+    """Exception raised when a model config file or override is invalid."""
+
     def __init__(self, message: str):
-        """Exception raised when the config file is invalid or conflicts with the parameters."""
         self.message = f"Invalid config file!\n{message}"
         super().__init__(self.message)
 
 
 class BaseModel(ABC, nn.Module):
+    """Abstract base class for VERS sequence-to-sequence models."""
+
     ROOT_DIR_NAME: str = "VERS-Models"
     MODEL_ROOT_DIR_NAME: str = "models"
     LANGS_ROOT_DIR_NAME: str = "langs"
@@ -39,7 +51,7 @@ class BaseModel(ABC, nn.Module):
     CHECKPOINTS_ROOT_DIR_NAME: str = "checkpoints"
     LOGS_ROOT_DIR_NAME: str = "logs"
     CONFIGS_ROOT_DIR_NAME: str = "configs"
-    BANNED_KEYS: Set[str] = {
+    BANNED_KEYS: ClassVar[set[str]] = {
         "cls_name",
         "device",
         "lang_name",
@@ -49,42 +61,72 @@ class BaseModel(ABC, nn.Module):
         "max_input_length",
         "max_output_length",
     }
-    MANDATORY_KEYS: Set[str] = set()
-    ALLOWED_KEYS: Set[str]  # abstract
+    MANDATORY_KEYS: ClassVar[set[str]] = set()
+    ALLOWED_KEYS: ClassVar[set[str]] = set()
+    COMMON_RUNTIME_KEYS: ClassVar[set[str]] = {
+        "lang_name",
+        "device",
+        "pretrained",
+        "class_name",
+        "num_epochs",
+        "work_dir",
+        "config_path",
+        "raise_twice",
+        "create_dirs",
+    }
+    input_size: int
+    output_size: int
+    max_input_length: int
+    max_output_length: int
 
     @classmethod
-    def get_root_dir(cls) -> tuple[Path, int]:
-        """Get the root directory of the project and the number of directories to go up to reach it."""
+    def _is_workspace_root(cls, path: Path) -> bool:
+        if path.name == cls.ROOT_DIR_NAME:
+            return True
+        pyproject = path / "pyproject.toml"
+        if pyproject.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                if "vers-models" in pyproject.read_text(encoding="utf-8"):
+                    return True
+        return (path / cls.LANGS_ROOT_DIR_NAME).is_dir() and (path / cls.MODEL_ROOT_DIR_NAME).is_dir()
+    @classmethod
+    def get_root_dir(cls, work_dir: str | Path | None = None) -> tuple[Path, int]:
+        """Resolve the workspace root directory without unbounded traversal."""
+        if work_dir is not None:
+            return Path(work_dir).expanduser().resolve(), 0
+
+        env_root = os.environ.get("VERS_ROOT")
+        if env_root:
+            return Path(env_root).expanduser().resolve(), 0
+
+        cwd = Path.cwd().resolve()
         relative_to_root = 0
-        cwd = Path.cwd()
-        while cwd.name != cls.ROOT_DIR_NAME:
+        while True:
+            if cls._is_workspace_root(cwd):
+                return cwd, relative_to_root
+            parent = cwd.parent
+            if parent == cwd:
+                raise FileNotFoundError(
+                    "Could not locate a VERS workspace directory. Pass --work_dir or set VERS_ROOT."
+                )
+            cwd = parent
             relative_to_root += 1
-            cwd = cwd.parent
-        return cwd, relative_to_root
-
     @classmethod
-    def solve_paths(cls) -> tuple[Path, int, Path, Path, Path, Path, Path, Path, Path]:
-        root_dir, relative_to_root = cls.get_root_dir()
-        (
-            lang_root,
-            eval_root,
-            errors_root,
-            logs_root,
-            checkpoints_root,
-            configs_root,
-            model_root
-        ) = [
-            root_dir / dir_name
-            for dir_name in [
-                cls.LANGS_ROOT_DIR_NAME,
-                cls.EVALS_ROOT_DIR_NAME,
-                cls.ERRORS_ROOT_DIR_NAME,
-                cls.LOGS_ROOT_DIR_NAME,
-                cls.CHECKPOINTS_ROOT_DIR_NAME,
-                cls.CONFIGS_ROOT_DIR_NAME,
-                cls.MODEL_ROOT_DIR_NAME
-            ]
-        ]
+    def _packaged_configs_dir(cls) -> Path:
+        return Path(str(resources.files("vers_models.configs")))
+    @classmethod
+    def solve_paths(
+        cls,
+        work_dir: str | Path | None = None,
+    ) -> tuple[Path, int, Path, Path, Path, Path, Path, Path, Path]:
+        root_dir, relative_to_root = cls.get_root_dir(work_dir=work_dir)
+        lang_root = root_dir / cls.LANGS_ROOT_DIR_NAME
+        eval_root = root_dir / cls.EVALS_ROOT_DIR_NAME
+        errors_root = root_dir / cls.ERRORS_ROOT_DIR_NAME
+        logs_root = root_dir / cls.LOGS_ROOT_DIR_NAME
+        checkpoints_root = root_dir / cls.CHECKPOINTS_ROOT_DIR_NAME
+        configs_root = cls._packaged_configs_dir()
+        model_root = root_dir / cls.MODEL_ROOT_DIR_NAME
 
         return (
             root_dir,
@@ -95,15 +137,33 @@ class BaseModel(ABC, nn.Module):
             logs_root,
             checkpoints_root,
             configs_root,
-            model_root
+            model_root,
         )
-
-
-    def set_paths(self, raise_twice=True) -> None:
-        """Uses get_root_dir and the class variables to set the paths for the model, and other directories."""
-        clone_repo = "does not exist, have you cloned the repository correctly ?"
-        twice = "already exists, you've probably executed the script twice without realizing it."
-
+    @classmethod
+    def default_config(cls) -> dict[str, Any]:
+        config_resource = resources.files("vers_models.configs").joinpath(f"{cls.__name__}.json")
+        if not config_resource.is_file():
+            raise FileNotFoundError(f"Packaged config file {cls.__name__}.json was not found")
+        with config_resource.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    @classmethod
+    def format_model_help(cls) -> str:
+        config = cls.default_config()
+        lines = [f"Model parameters for {cls.__name__}:"]
+        for key in sorted(config):
+            val = config[key]
+            if val == "TO SPECIFY":
+                lines.append(f"  --{key}: required (derived from dataset/runtime)")
+            else:
+                lines.append(f"  --{key}: default={val!r} ({type(val).__name__})")
+        return "\n".join(lines)
+    def set_paths(
+        self,
+        raise_twice: bool = True,
+        create_dirs: bool = False,
+        work_dir: str | Path | None = None,
+    ) -> None:
+        """Populate workspace and artifact paths; create output directories lazily when requested."""
         (
             self.root_dir,
             self.relative_to_root,
@@ -113,86 +173,109 @@ class BaseModel(ABC, nn.Module):
             self.logs_root,
             self.checkpoints_root,
             self.configs_root,
-            self.model_root
-        ) = self.solve_paths()
+            self.model_root,
+        ) = self.solve_paths(work_dir=work_dir)
 
         self.lang_dir = self.lang_root / self.lang
-        assert self.lang_dir.exists(), f"Language directory {self.lang_dir} does not exist, if you are using a new language, please create it first with the ``--make_lang`` argument."
-
         self.eval_dir = self.eval_root
-        assert self.eval_dir.exists(), f"Eval directory {self.eval_dir} {clone_repo}"
-        self.eval_path = self.eval_dir / f"{self.cls_name}_{self.start_datetime_str}.json"
+        self.start_datetime_str = self._unique_run_timestamp(self.model_root)
+        self.eval_path = self.eval_dir / f"{self.cls_name}_{self.start_datetime_str}.parquet"
         self.latent_path = self.eval_dir / f"{self.cls_name}_{self.start_datetime_str}_latents.npy"
         self.errors_dir = self.errors_root
-        assert self.errors_dir.exists(), f"Errors directory {self.errors_dir} {clone_repo}"
         self.logs_dir = self.logs_root
-        assert self.logs_dir.exists(), f"Logs directory {self.logs_dir} {clone_repo}"
         self.configs_dir = self.configs_root
-        assert self.configs_dir.exists(), f"Configs directory {self.configs_dir} {clone_repo}"
-
         self.config_file = self.configs_dir / f"{self.cls_name}.json"
-        assert self.config_file.exists(), f"Config file {self.config_file} {clone_repo}"
 
         self.model_dir = self.model_root / self.cls_name / self.start_datetime_str
-        try:
-            self.model_dir.mkdir(parents=True)
-        except FileExistsError:
-            if raise_twice:
-                raise FileExistsError(f"Model directory {self.model_dir} {twice}")
         self.checkpoints_dir = self.checkpoints_root / self.cls_name / self.start_datetime_str
-        try:
-            self.checkpoints_dir.mkdir(parents=True)
-        except FileExistsError:
-            if raise_twice:
-                raise FileExistsError(f"Checkpoints directory {self.checkpoints_dir} {twice}")
 
-    def read_config(self, **kwargs) -> dict[str, Any]:
-        """Read the config file and update it with the kwargs."""
-        if kwargs["pretrained"] is True:  # `is True` means really set to True and not to a truthy value
-            return kwargs
+        if create_dirs:
+            try:
+                self.model_dir.mkdir(parents=True)
+            except FileExistsError as e:
+                if raise_twice:
+                    raise FileExistsError(
+                        f"Model directory {self.model_dir} already exists."
+                    ) from e
+            try:
+                self.checkpoints_dir.mkdir(parents=True)
+            except FileExistsError as e:
+                if raise_twice:
+                    raise FileExistsError(
+                        f"Checkpoints directory {self.checkpoints_dir} already exists."
+                    ) from e
+    def read_config(
+        self,
+        config_path: str | Path | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Load and strictly validate model configuration against ALLOWED_KEYS."""
+        allowed_all = self.ALLOWED_KEYS | self.COMMON_RUNTIME_KEYS
+        if self.ALLOWED_KEYS:
+            unknown_kwargs = set(kwargs) - allowed_all
+            if unknown_kwargs:
+                raise InvalidConfigError(
+                    f"Unknown parameter(s) for {self.__class__.__name__}: {sorted(unknown_kwargs)}"
+                )
 
-        with open(self.config_file, "r", encoding="utf-8") as f:
-            config = json.load(f)
+        if kwargs.get("pretrained") is True:
+            runtime_only = {"work_dir", "config_path", "raise_twice", "create_dirs"}
+            config = {k: v for k, v in kwargs.items() if k not in runtime_only}
+            config["class_name"] = self.__class__.__name__
+            return config
+
+        if config_path is not None:
+            cfg_file = Path(config_path)
+            if not cfg_file.is_file():
+                raise FileNotFoundError(f"Config file {cfg_file} does not exist")
+            with cfg_file.open("r", encoding="utf-8") as f:
+                config = json.load(f)
+        else:
+            config = self.default_config()
+
+        if self.ALLOWED_KEYS:
+            unknown_cfg = set(config) - allowed_all
+            if unknown_cfg:
+                raise InvalidConfigError(
+                    f"Unknown key(s) in config for {self.__class__.__name__}: {sorted(unknown_cfg)}"
+                )
 
         for banned_key in self.BANNED_KEYS:
-            if banned_key not in config:
-                continue
-            if config[banned_key] == "TO SPECIFY":
-                continue
-            raise InvalidConfigError(
-                f"Key {banned_key} is not allowed in the config file, please remove it or set it to `TO SPECIFY`.")
+            if banned_key in config and config[banned_key] != "TO SPECIFY":
+                raise InvalidConfigError(
+                    f"Key {banned_key} is not allowed in the config file; remove it or set it to `TO SPECIFY`."
+                )
 
         for key in self.MANDATORY_KEYS:
-            if key not in config:
-                raise InvalidConfigError(f"Key {key} is mandatory in the config file, please add it and set it")
-            if config[key] == "TO SPECIFY":
+            if key not in config or config[key] == "TO SPECIFY":
                 raise InvalidConfigError(
-                    f"Key {key} is mandatory in the config file, please add it and set it to a valid value.")
+                    f"Key {key} is mandatory in the config file; please set it to a valid value."
+                )
 
-        config.update(kwargs)
+        runtime_only = {"work_dir", "config_path", "raise_twice", "create_dirs"}
+        filtered_kwargs = {k: v for k, v in kwargs.items() if k not in runtime_only}
+        config.update(filtered_kwargs)
 
         for key, value in config.items():
             if value == "TO SPECIFY":
                 raise InvalidConfigError(
-                    f"Key {key} is not set by the config file, please set it to a valid value with the `--{key}` argument.")
+                    f"Key {key} is not set by the config file; provide `--{key}`."
+                )
 
         config["class_name"] = self.__class__.__name__
-
+        config.setdefault("pretrained", False)
         return config
-
     @staticmethod
-    def jsonify_types(obj):
+    def jsonify_types(obj: Any) -> Any:
         if isinstance(obj, Path):
             return obj.as_posix()
-        elif isinstance(obj, ndarray):
+        if isinstance(obj, ndarray):
             return obj.tolist()
-        elif isinstance(obj, Tensor):
+        if isinstance(obj, Tensor):
             return obj.tolist()
-        elif isinstance(obj, torch.device):
+        if isinstance(obj, torch.device):
             return None
-        else:
-            raise TypeError(f'Object of type {obj.__class__.__name__} is not JSON serializable')
-
+        raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
     @abstractmethod
     def __init__(self, **kwargs):
         super().__init__()
@@ -231,8 +314,14 @@ class BaseModel(ABC, nn.Module):
         self.set_paths(raise_twice=kwargs.get("raise_twice", True))
 
         self.params = self.read_config(**kwargs)
-
-
+    def _unique_run_timestamp(self, model_root: Path) -> str:
+        base = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        candidate = base
+        idx = 1
+        while (model_root / self.cls_name / candidate).exists():
+            candidate = f"{base}_{idx}"
+            idx += 1
+        return candidate
     def save(self) -> tuple[Path, Path]:
         """Save the model (and parameters) to its directory."""
         torch.save(self.state_dict(), self.model_dir / Path("model.pth"))
@@ -252,7 +341,6 @@ class BaseModel(ABC, nn.Module):
         print("Model and parameters saved successfully")
 
         return self.model_dir / Path("model.pth"), self.model_dir / Path("params.json")
-
     @staticmethod
     def ensure_compatibility(
             model_s: Union[Path, Iterable[Path]],
@@ -275,8 +363,6 @@ class BaseModel(ABC, nn.Module):
                 return model
 
         return None
-
-
     @classmethod
     def load(
             cls,
@@ -335,7 +421,6 @@ class BaseModel(ABC, nn.Module):
             model.criterion.load_state_dict(torch.load(model_dir / Path("criterion.pth"), map_location=device))
 
         return model, params, model_dir
-
     @classmethod
     def load_with_languages(
             cls,
@@ -358,12 +443,10 @@ class BaseModel(ABC, nn.Module):
         model.set_current_languages(input_lang, output_lang)
         
         return model, params, model_dir
-
     def set_current_languages(self, input_lang: "Language", output_lang: "Language"):
         """Set the current input and output languages for the model."""
         self._current_input_lang = input_lang
         self._current_output_lang = output_lang
-
     def to_tensor(self, src:Union[ndarray, list, Tensor]) -> Tensor:
         if isinstance(src, (ndarray, list)):
             return torch.tensor(src, dtype=torch.long, device=self.device)
@@ -371,7 +454,6 @@ class BaseModel(ABC, nn.Module):
             return src.to(self.device)
         else:
             raise TypeError("src must be a numpy array, list, or torch tensor")
-
     def handle_unknown_tokens(self, src:Union[ndarray, list, Tensor], lang:Language) -> Tensor:
         """Checks for tokens not in the vocabulary and replaces them with the UNK token"""
         tensor = self.to_tensor(src)
@@ -388,8 +470,6 @@ class BaseModel(ABC, nn.Module):
                 tensor[mask] = lang.UNK_ID
 
         return tensor
-
-
     def _merge_vocabularies(self, old_lang: "Language", new_lang: "Language") -> "Language":
         """Merge vocabularies by building upon the old language and extending it with new tokens."""
         if new_lang.n_tokens >= old_lang.n_tokens:
@@ -424,7 +504,6 @@ class BaseModel(ABC, nn.Module):
         merged_lang.max_length = max(old_lang.max_length, new_lang.max_length)
         
         return merged_lang
-
     def _create_vocab_mapping(self, old_lang: "Language", new_lang: "Language") -> dict:
         """Create a mapping from old vocabulary indices to new vocabulary indices."""
         return {
@@ -433,7 +512,6 @@ class BaseModel(ABC, nn.Module):
             if token in new_lang.token2index
             # But since we are supposed to merge vocabularies, this should not happen, I could remove it we'll see
         }
-
     def _resize_embedding_layer(
             self, 
             embedding_layer: nn.Embedding, 
@@ -457,7 +535,6 @@ class BaseModel(ABC, nn.Module):
                     new_embedding.weight[new_idx] = embedding_layer.weight[old_idx]
         
         return new_embedding
-
     def _resize_linear_layer(
             self, 
             linear_layer: nn.Linear, 
@@ -500,23 +577,18 @@ class BaseModel(ABC, nn.Module):
                             new_linear.bias[new_idx] = linear_layer.bias[old_idx]
         
         return new_linear
-
-
     def to(self, device: Union[str, torch.device]) -> Type["BaseModel"]:
         """Move the model to the specified device."""
         self.device = torch.device(device)
         super().to(device)
         return self
-
     @abstractmethod
     def partial_forward(self, src:Tensor) -> Tensor:
         """Perform a forward pass on the source tensor only, typically used for encoder-only models."""
         raise NotImplementedError("Partial forward method not implemented")
-
     @abstractmethod
     def forward(self, src:Tensor, trg:Tensor) -> Tensor:
         raise NotImplementedError("Forward method not implemented")
-
     def predict(
             self,
             src:Union[ndarray, list, Tensor, DataLoader],
@@ -533,26 +605,21 @@ class BaseModel(ABC, nn.Module):
 
         src = self.to_tensor(src)
         return self._predict_single(src, lang_output)
-
     @abstractmethod
     def _predict_single(self, src: Tensor, lang_output: Language) -> Iterable[str]:
         raise NotImplementedError("_predict_single method not implemented")
-
     def _predict_batch(self, src: Tensor, lang_output: Language) -> Iterable[Iterable[str]]:
         raise NotImplementedError("_predict_batch method not implemented")
-
     def _handle_dataloader_input(self, src: DataLoader, lang_output: Language):
         return [
             self.predict(batch, lang_output, batch_mode=True)
             for batch in src
         ]
-
     def _process_batch_input(self, src: Tensor) -> Tensor:
         src = self.to_tensor(src)
         if src.dim() == 1:
             src = src.unsqueeze(0)
         return src
-
     @abstractmethod
     def do_train(
             self,
@@ -566,7 +633,6 @@ class BaseModel(ABC, nn.Module):
             **kwargs,
     ):
         raise NotImplementedError("Train method not implemented")
-
     @abstractmethod
     def finetune(
             self,
@@ -577,7 +643,6 @@ class BaseModel(ABC, nn.Module):
     ):
         """Fine-tune the model for new languages by adjusting layer sizes and preserving weights."""
         raise NotImplementedError("Finetune method not implemented")
-
     def __del__(self):
         """Clean up the model directory and checkpoints directory if they are empty."""
         with suppress(AttributeError, OSError, KeyboardInterrupt):
@@ -588,13 +653,10 @@ class BaseModel(ABC, nn.Module):
             if (hasattr(self, 'checkpoints_dir') and self.checkpoints_dir.exists() and
                 not any(self.checkpoints_dir.iterdir())):
                 self.checkpoints_dir.rmdir()
-
     def __repr__(self):
         return f"{self.__class__.__name__}({self.params})"
-
     def __str__(self):
         return f"{self.__class__.__name__}({self.params})"
-
     def __hash__(self):
         hashable_items = []
         for key, value in self.params.items():
@@ -605,12 +667,9 @@ class BaseModel(ABC, nn.Module):
                 hashable_items.append((key, str(type(value))))
 
         return hash((self.__class__.__name__, frozenset(hashable_items)))
-
     def __eq__(self, other):
         if not isinstance(other, BaseModel):
             return False
         return self.__class__.__name__ == other.__class__.__name__ and self.params == other.params
-
     def __ne__(self, other):
         return not self.__eq__(other)
-
