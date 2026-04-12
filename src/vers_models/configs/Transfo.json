@@ -9,5 +9,8 @@
   "num_encoder_layers": 6,
   "num_decoder_layers": 6,
   "ff_dim": 2048,
-  "lr": 0.001
+  "lr": 0.001,
+  "max_grad_norm": 1.0,
+  "use_scheduler": true,
+  "warmup_steps": 400
 }

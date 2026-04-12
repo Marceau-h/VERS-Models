@@ -37,6 +37,6 @@ profiler_trace_*.json
 *.ndjson
 *.parquet
 
-!/configs/*.json
+!/src/vers_models/configs/*.json
 !/examples/*.json
 !LICENSE.txt
