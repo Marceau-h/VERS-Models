@@ -277,43 +277,31 @@ class BaseModel(ABC, nn.Module):
             return None
         raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
     @abstractmethod
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any):
         super().__init__()
 
-        try:
-            0 in self.__class__.ALLOWED_KEYS
-        except AttributeError:
-            pass
-
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-
-        self.optimizer: Optional[Optimizer] = None
-        self.criterion: Optional[nn.Module] = None
+        self.optimizer: Optimizer | None = None
+        self.criterion: nn.Module | None = None
 
         self.start_datetime: datetime = datetime.now()
-        self.start_datetime_str: str = self.start_datetime.strftime("%Y-%m-%d_%H-%M-%S")
+        self.start_datetime_str = self.start_datetime.strftime("%Y-%m-%d_%H-%M-%S")
 
-        self.params: dict = kwargs
         self.cls_name = self.__class__.__name__
-        self.device: torch.device = torch.device(kwargs.get("device", "cuda" if is_available() else "cpu"))
-        self.lang = kwargs["lang_name"]
+        self.device: torch.device = torch.device(kwargs.get("device") or ("cuda" if is_available() else "cpu"))
+        if "lang_name" not in kwargs or not kwargs["lang_name"]:
+            raise InvalidConfigError("lang_name must be specified")
+        self.lang: str = str(kwargs["lang_name"])
 
-        self.root_dir: Path = None
-        self.relative_to_root: int = None
-        self.lang_dir: Path = None
-        self.eval_dir: Path = None
-        self.latent_path: Path = None
-        self.eval_path: Path = None
-        self.errors_dir: Path = None
-        self.logs_dir: Path = None
-        self.configs_dir: Path = None
-        self.config_file: Path = None
-        self.model_dir: Path = None
-        self.checkpoints_dir: Path = None
-        self.set_paths(raise_twice=kwargs.get("raise_twice", True))
+        self._work_dir: Path | None = Path(kwargs["work_dir"]).resolve() if kwargs.get("work_dir") else None
+        self.set_paths(
+            raise_twice=kwargs.get("raise_twice", True),
+            create_dirs=kwargs.get("create_dirs", False),
+            work_dir=kwargs.get("work_dir"),
+        )
 
-        self.params = self.read_config(**kwargs)
+        self.params: dict[str, Any] = self.read_config(**kwargs)
+        self._current_input_lang: Language | None = None
+        self._current_output_lang: Language | None = None
     def _unique_run_timestamp(self, model_root: Path) -> str:
         base = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         candidate = base
@@ -322,126 +310,173 @@ class BaseModel(ABC, nn.Module):
             candidate = f"{base}_{idx}"
             idx += 1
         return candidate
+    def allocate_new_run_dir(self, raise_twice: bool = False) -> Path:
+        """Assign a fresh timestamped model_dir (used when saving a fine-tuned model)."""
+        self.start_datetime = datetime.now()
+        self.start_datetime_str = self._unique_run_timestamp(self.model_root)
+        self.eval_path = self.eval_dir / f"{self.cls_name}_{self.start_datetime_str}.parquet"
+        self.latent_path = self.eval_dir / f"{self.cls_name}_{self.start_datetime_str}_latents.npy"
+        self.model_dir = self.model_root / self.cls_name / self.start_datetime_str
+        self.checkpoints_dir = self.checkpoints_root / self.cls_name / self.start_datetime_str
+        if raise_twice and self.model_dir.exists():
+            raise FileExistsError(f"Model directory {self.model_dir} already exists.")
+        return self.model_dir
     def save(self) -> tuple[Path, Path]:
-        """Save the model (and parameters) to its directory."""
-        torch.save(self.state_dict(), self.model_dir / Path("model.pth"))
+        """Save model weights, optimizer/criterion state, and params.json to model_dir."""
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        model_path = self.model_dir / "model.pth"
+        params_path = self.model_dir / "params.json"
+
+        torch.save(self.state_dict(), model_path)
 
         if self.optimizer is not None:
-            self.optimizer.zero_grad()
-            torch.save(self.optimizer.state_dict(), self.model_dir / Path("optimizer.pth"))
+            self.optimizer.zero_grad(set_to_none=True)
+            torch.save(self.optimizer.state_dict(), self.model_dir / "optimizer.pth")
 
         if self.criterion is not None:
-            torch.save(self.criterion.state_dict(), self.model_dir / Path("criterion.pth"))
+            torch.save(self.criterion.state_dict(), self.model_dir / "criterion.pth")
 
-        self.params["pretrained"] = True
+        runtime_only = {"work_dir", "config_path", "raise_twice", "create_dirs"}
+        params_to_save = {k: v for k, v in self.params.items() if k not in runtime_only}
+        params_to_save["pretrained"] = True
 
-        with open(self.model_dir / Path("params.json"), "w", encoding="utf-8") as f:
-            json.dump(self.params, f, default=self.jsonify_types, indent=4)
+        with params_path.open("w", encoding="utf-8") as f:
+            json.dump(params_to_save, f, default=self.jsonify_types, indent=4)
 
-        print("Model and parameters saved successfully")
-
-        return self.model_dir / Path("model.pth"), self.model_dir / Path("params.json")
+        logger.info("Model and parameters saved to %s", self.model_dir)
+        return model_path, params_path
     @staticmethod
     def ensure_compatibility(
-            model_s: Union[Path, Iterable[Path]],
-            lang_name: str,
-    ) -> Optional[Path]:
-        """Ensure that the model is compatible with the current class and language."""
-        if isinstance(model_s, Path):
-            model_s = [model_s]
+        model_s: Path | Iterable[Path],
+        lang_name: str,
+    ) -> Path | None:
+        """Return the first model directory trained on lang_name, or None if none match."""
+        candidates = [model_s] if isinstance(model_s, Path) else list(model_s)
+        if not candidates:
+            raise ValueError("model_s must be a Path or a non-empty iterable of Paths")
 
-        assert all(isinstance(model, Path) for model in model_s), "model_s must be a Path or an iterable of Paths"
-        assert len(model_s) > 0, "model_s must be a non-empty iterable of Paths"
-
-        for model in model_s:
+        for model in candidates:
+            if not isinstance(model, Path):
+                raise TypeError(f"Expected Path in model_s, got {type(model).__name__}")
             params_file = model / "params.json"
-            if not params_file.exists():
+            if not params_file.is_file():
                 continue
-            with params_file.open(mode="r", encoding="utf-8") as f:
+            with params_file.open("r", encoding="utf-8") as f:
                 params = json.load(f)
-            if params["lang_name"] == lang_name:
+            if params.get("lang_name") == lang_name:
                 return model
 
         return None
     @classmethod
     def load(
-            cls,
-            /,
-            lang_name: str,
-            *args,
-            datetime_str: Optional[str] = None,
-            default_to_latest: bool = True,
-            device: Optional[Union[str, torch.device]] = None,
-            **kwargs
-    ) -> tuple[type["BaseModel"], dict[str, Any], Path]:
-        """Load the model from the given path."""
-        if device is None:
-            device = "cuda" if is_available() else "cpu"
-
-        model_root_dir = cls.get_root_dir()[0] / Path(cls.MODEL_ROOT_DIR_NAME) / cls.__name__
+        cls,
+        /,
+        lang_name: str,
+        *args: Any,
+        datetime_str: str | None = None,
+        default_to_latest: bool = True,
+        device: str | torch.device | None = None,
+        work_dir: str | Path | None = None,
+        **kwargs: Any,
+    ) -> tuple[Self, dict[str, Any], Path]:
+        """Load a saved model checkpoint without creating spurious directories."""
+        resolved_device = torch.device(device) if device is not None else torch.device(
+            "cuda" if is_available() else "cpu"
+        )
+        root_dir, _ = cls.get_root_dir(work_dir=work_dir)
+        model_root_dir = root_dir / cls.MODEL_ROOT_DIR_NAME / cls.__name__
 
         if not model_root_dir.exists():
-            raise FileNotFoundError(f"Model directory {model_root_dir} does not exist, no model to load.")
+            raise FileNotFoundError(f"Model directory {model_root_dir} does not exist; no model to load.")
 
         if datetime_str is None:
-            if default_to_latest:
-                lst_models = sorted(model_root_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
-                if len(lst_models) == 0:
-                    raise FileNotFoundError(f"Model directory {model_root_dir} is empty, no model to load.")
-                model_dir = cls.ensure_compatibility(lst_models, lang_name)
-                assert model_dir is not None, f"No compatible models were found in {model_root_dir} for {lang_name}, please double check the language name and the desired model class."
-            else:
+            if not default_to_latest:
                 raise FileNotFoundError(
-                    f"`default_to_latest` was manually set to False, please specify a datetime string if you want to load a specific model or leave the `default_to_latest` to True.")
+                    "`default_to_latest` is False; specify `datetime_str` to load a model."
+                )
+            lst_models = sorted(
+                (p for p in model_root_dir.iterdir() if p.is_dir()),
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            )
+            if not lst_models:
+                raise FileNotFoundError(f"Model directory {model_root_dir} is empty; no model to load.")
+            model_dir = cls.ensure_compatibility(lst_models, lang_name)
+            if model_dir is None:
+                raise FileNotFoundError(
+                    f"No compatible models found in {model_root_dir} for language {lang_name!r}."
+                )
         else:
-            model_dir = model_root_dir / Path(datetime_str)
-            if not model_dir.exists():
+            candidate_dir = model_root_dir / datetime_str
+            if not candidate_dir.exists():
                 raise FileNotFoundError(
-                    f"Model directory {model_dir} does not exist, have you specified the correct datetime string ?")
-            model_dir = cls.ensure_compatibility(model_dir, lang_name)
-            assert model_dir is not None, f"Model directory {model_dir} does exist but was trained on another lang than {lang_name}, please double check the language name and the desired model class."
+                    f"Model directory {candidate_dir} does not exist; verify datetime_str={datetime_str!r}."
+                )
+            model_dir = cls.ensure_compatibility(candidate_dir, lang_name)
+            if model_dir is None:
+                raise InvalidConfigError(
+                    f"Model directory {candidate_dir} was not trained on language {lang_name!r}."
+                )
 
-        with open(model_dir / Path("params.json"), "r", encoding="utf-8") as f:
+        with (model_dir / "params.json").open("r", encoding="utf-8") as f:
             params = json.load(f)
 
-        if params["class_name"] != cls.__name__:
+        if params.get("class_name") != cls.__name__:
             raise InvalidConfigError(
-                f"Model {params['class_name']} is not compatible with the current class {cls.__name__}, please load the model using the correct class.")
+                f"Model {params.get('class_name')} is not compatible with {cls.__name__}."
+            )
 
-        params["device"] = device
+        params["device"] = resolved_device
+        params["pretrained"] = True
+        params["create_dirs"] = False
+        if work_dir is not None:
+            params["work_dir"] = work_dir
 
-        model = cls(**params).to(device)
+        model = cls(**params).to(resolved_device)
+        model.model_dir = model_dir
 
-        model.load_state_dict(torch.load(model_dir / Path("model.pth"), map_location=device))
+        model.load_state_dict(
+            torch.load(model_dir / "model.pth", map_location=resolved_device, weights_only=True)
+        )
 
-        if (model_dir / Path("optimizer.pth")).exists():
-            model.optimizer.load_state_dict(torch.load(model_dir / Path("optimizer.pth"), map_location=device))
+        opt_path = model_dir / "optimizer.pth"
+        if opt_path.exists() and model.optimizer is not None:
+            model.optimizer.load_state_dict(
+                torch.load(opt_path, map_location=resolved_device, weights_only=True)
+            )
 
-        if (model_dir / Path("criterion.pth")).exists():
-            model.criterion.load_state_dict(torch.load(model_dir / Path("criterion.pth"), map_location=device))
+        crit_path = model_dir / "criterion.pth"
+        if crit_path.exists() and model.criterion is not None:
+            model.criterion.load_state_dict(
+                torch.load(crit_path, map_location=resolved_device, weights_only=True)
+            )
 
         return model, params, model_dir
     @classmethod
     def load_with_languages(
-            cls,
-            /,
-            lang_name: str,
-            input_lang: "Language",
-            output_lang: "Language", 
-            *args,
-            datetime_str: Optional[str] = None,
-            default_to_latest: bool = True,
-            device: Optional[Union[str, torch.device]] = None,
-            **kwargs
-    ) -> tuple[type["BaseModel"], dict[str, Any], Path]:
-        """Load the model and automatically set the current languages for fine-tuning."""
+        cls,
+        /,
+        lang_name: str,
+        input_lang: Language,
+        output_lang: Language,
+        *args: Any,
+        datetime_str: str | None = None,
+        default_to_latest: bool = True,
+        device: str | torch.device | None = None,
+        work_dir: str | Path | None = None,
+        **kwargs: Any,
+    ) -> tuple[Self, dict[str, Any], Path]:
+        """Load a model and attach its input/output Language objects for fine-tuning."""
         model, params, model_dir = cls.load(
-            lang_name, *args, datetime_str=datetime_str, 
-            default_to_latest=default_to_latest, device=device, **kwargs
+            lang_name,
+            *args,
+            datetime_str=datetime_str,
+            default_to_latest=default_to_latest,
+            device=device,
+            work_dir=work_dir,
+            **kwargs,
         )
-        
         model.set_current_languages(input_lang, output_lang)
-        
         return model, params, model_dir
     def set_current_languages(self, input_lang: "Language", output_lang: "Language"):
         """Set the current input and output languages for the model."""
@@ -657,19 +692,3 @@ class BaseModel(ABC, nn.Module):
         return f"{self.__class__.__name__}({self.params})"
     def __str__(self):
         return f"{self.__class__.__name__}({self.params})"
-    def __hash__(self):
-        hashable_items = []
-        for key, value in self.params.items():
-            try:
-                hash(value)
-                hashable_items.append((key, value))
-            except TypeError:
-                hashable_items.append((key, str(type(value))))
-
-        return hash((self.__class__.__name__, frozenset(hashable_items)))
-    def __eq__(self, other):
-        if not isinstance(other, BaseModel):
-            return False
-        return self.__class__.__name__ == other.__class__.__name__ and self.params == other.params
-    def __ne__(self, other):
-        return not self.__eq__(other)
