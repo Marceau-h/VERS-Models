@@ -478,107 +478,94 @@ class BaseModel(ABC, nn.Module):
         )
         model.set_current_languages(input_lang, output_lang)
         return model, params, model_dir
-    def set_current_languages(self, input_lang: "Language", output_lang: "Language"):
-        """Set the current input and output languages for the model."""
+    def set_current_languages(self, input_lang: Language, output_lang: Language) -> None:
         self._current_input_lang = input_lang
         self._current_output_lang = output_lang
-    def to_tensor(self, src:Union[ndarray, list, Tensor]) -> Tensor:
+    def to_tensor(self, src: ndarray | list | Tensor) -> Tensor:
         if isinstance(src, (ndarray, list)):
             return torch.tensor(src, dtype=torch.long, device=self.device)
-        elif isinstance(src, Tensor):
+        if isinstance(src, Tensor):
             return src.to(self.device)
-        else:
-            raise TypeError("src must be a numpy array, list, or torch tensor")
-    def handle_unknown_tokens(self, src:Union[ndarray, list, Tensor], lang:Language) -> Tensor:
-        """Checks for tokens not in the vocabulary and replaces them with the UNK token"""
-        tensor = self.to_tensor(src)
-
-        if tensor.dim() == 1:
-            mask = tensor >= lang.n_tokens
-            if mask.any():
-                print(f"Warning: Found unknown tokens in input: {tensor[mask].tolist()}")
-                tensor[mask] = lang.UNK_ID
-        else:
-            mask = tensor >= lang.n_tokens
-            if mask.any():
-                print(f"Warning: Found {mask.sum().item()} unknown tokens in batch")
-                tensor[mask] = lang.UNK_ID
-
+        raise TypeError("src must be a numpy array, list, or torch tensor")
+    def handle_unknown_tokens(self, src: ndarray | list | Tensor, lang: Language) -> Tensor:
+        """Return a tensor copy with out-of-range or negative token IDs replaced by UNK_ID."""
+        tensor = self.to_tensor(src).clone()
+        model_limit = getattr(self, "input_size", lang.n_tokens)
+        vocab_limit = min(lang.n_tokens, model_limit)
+        mask = (tensor < 0) | (tensor >= vocab_limit)
+        if mask.any():
+            logger.warning("Replaced %d out-of-vocabulary token(s) with UNK_ID", int(mask.sum().item()))
+            tensor[mask] = lang.UNK_ID
         return tensor
-    def _merge_vocabularies(self, old_lang: "Language", new_lang: "Language") -> "Language":
-        """Merge vocabularies by building upon the old language and extending it with new tokens."""
+    def _merge_vocabularies(self, old_lang: Language, new_lang: Language) -> Language:
+        """Extend old_lang deterministically with new tokens from new_lang while preserving old IDs."""
         if new_lang.n_tokens >= old_lang.n_tokens:
-            
-            for i in range(old_lang.n_tokens):
-                if (
-                    i not in new_lang.index2token 
-                    or new_lang.index2token[i] != old_lang.index2token[i]
-                ):
-                        break
-            else:
+            all_match = all(
+                i in new_lang.index2token and new_lang.index2token[i] == old_lang.index2token[i]
+                for i in range(old_lang.n_tokens)
+            )
+            if all_match:
                 return new_lang
-        
+
         merged_lang = Language(old_lang.name, old_lang.sep)
-        
         merged_lang.token2index = old_lang.token2index.copy()
-        merged_lang.index2token = old_lang.index2token.copy() 
+        merged_lang.index2token = old_lang.index2token.copy()
         merged_lang.token2count = old_lang.token2count.copy()
         merged_lang.n_tokens = old_lang.n_tokens
-        merged_lang.max_length = old_lang.max_length
-        
-        new_tokens = set(new_lang.token2index.keys()) - set(merged_lang.token2index.keys())
-        for token in new_tokens:
-            merged_lang.token2index[token] = merged_lang.n_tokens
 
-            merged_lang.index2token[merged_lang.n_tokens] = token
-            merged_lang.token2count[token] += new_lang.token2count.get(token, 1) # .get() to be extra safe
+        for token in new_lang.token2index:
+            if token not in merged_lang.token2index:
+                idx = merged_lang.n_tokens
+                merged_lang.token2index[token] = idx
+                merged_lang.index2token[idx] = token
+                merged_lang.token2count[token] = new_lang.token2count.get(token, 1)
+                merged_lang.n_tokens += 1
 
-            merged_lang.n_tokens += 1
-
-        # Keep the biggest max_length between the two languages
         merged_lang.max_length = max(old_lang.max_length, new_lang.max_length)
-        
         return merged_lang
-    def _create_vocab_mapping(self, old_lang: "Language", new_lang: "Language") -> dict:
-        """Create a mapping from old vocabulary indices to new vocabulary indices."""
+    def _create_vocab_mapping(self, old_lang: Language, new_lang: Language) -> dict[int, int]:
         return {
             old_idx: new_lang.token2index[token]
             for old_idx, token in old_lang.index2token.items()
             if token in new_lang.token2index
-            # But since we are supposed to merge vocabularies, this should not happen, I could remove it we'll see
         }
     def _resize_embedding_layer(
-            self, 
-            embedding_layer: nn.Embedding, 
-            new_vocab_size: int, 
-            vocab_mapping: dict,
-            init_std: float = 0.1
+        self,
+        embedding_layer: nn.Embedding,
+        new_vocab_size: int,
+        vocab_mapping: dict[int, int],
+        init_std: float = 0.1,
     ) -> nn.Embedding:
-        """Resize an embedding layer to accommodate a new vocabulary size."""
+        """Resize an embedding layer while preserving weights and padding_idx."""
         old_vocab_size, embed_dim = embedding_layer.weight.shape
-        
         if new_vocab_size <= old_vocab_size:
             return embedding_layer
-            
-        new_embedding = nn.Embedding(new_vocab_size, embed_dim).to(embedding_layer.weight.device)
-        
+
+        pad_idx = embedding_layer.padding_idx
+        new_embedding = nn.Embedding(
+            new_vocab_size,
+            embed_dim,
+            padding_idx=pad_idx,
+        ).to(embedding_layer.weight.device)
         nn.init.normal_(new_embedding.weight, mean=0.0, std=init_std)
-        
+
         with torch.no_grad():
             for old_idx, new_idx in vocab_mapping.items():
-                if old_idx < old_vocab_size and new_idx < new_vocab_size:
+                if 0 <= old_idx < old_vocab_size and 0 <= new_idx < new_vocab_size:
                     new_embedding.weight[new_idx] = embedding_layer.weight[old_idx]
-        
+            if pad_idx is not None and 0 <= pad_idx < new_vocab_size:
+                new_embedding.weight[pad_idx].zero_()
+
         return new_embedding
     def _resize_linear_layer(
-            self, 
-            linear_layer: nn.Linear, 
-            new_output_size: int, 
-            vocab_mapping: dict,
-            init_std: float = 0.1,
-            resize_input: bool = False
+        self,
+        linear_layer: nn.Linear,
+        new_output_size: int,
+        vocab_mapping: dict[int, int],
+        init_std: float = 0.1,
+        resize_input: bool = False,
     ) -> nn.Linear:
-        """Resize a linear layer's output (or input) dimension to accommodate new vocabulary."""
+        """Resize a linear layer's input or output dimension while preserving mapped weights."""
         if resize_input:
             old_size = linear_layer.in_features
             new_size = new_output_size
@@ -589,33 +576,38 @@ class BaseModel(ABC, nn.Module):
             new_size = new_output_size
             in_features = linear_layer.in_features
             out_features = new_size
-        
+
         if new_size <= old_size:
             return linear_layer
-            
-        new_linear = nn.Linear(in_features, out_features).to(linear_layer.weight.device)
-        
+
+        new_linear = nn.Linear(
+            in_features,
+            out_features,
+            bias=linear_layer.bias is not None,
+        ).to(linear_layer.weight.device)
         nn.init.normal_(new_linear.weight, mean=0.0, std=init_std)
         if new_linear.bias is not None:
             nn.init.normal_(new_linear.bias, mean=0.0, std=init_std)
-        
+
         with torch.no_grad():
             if resize_input:
                 for old_idx, new_idx in vocab_mapping.items():
-                    if old_idx < old_size and new_idx < new_size:
+                    if 0 <= old_idx < old_size and 0 <= new_idx < new_size:
                         new_linear.weight[:, new_idx] = linear_layer.weight[:, old_idx]
             else:
                 for old_idx, new_idx in vocab_mapping.items():
-                    if old_idx < old_size and new_idx < new_size:
+                    if 0 <= old_idx < old_size and 0 <= new_idx < new_size:
                         new_linear.weight[new_idx] = linear_layer.weight[old_idx]
                         if new_linear.bias is not None and linear_layer.bias is not None:
                             new_linear.bias[new_idx] = linear_layer.bias[old_idx]
-        
+
         return new_linear
-    def to(self, device: Union[str, torch.device]) -> Type["BaseModel"]:
-        """Move the model to the specified device."""
-        self.device = torch.device(device)
-        super().to(device)
+    def to(self, *args: Any, **kwargs: Any) -> Self:
+        if args and isinstance(args[0], (str, torch.device)):
+            self.device = torch.device(args[0])
+        elif "device" in kwargs and kwargs["device"] is not None:
+            self.device = torch.device(kwargs["device"])
+        super().to(*args, **kwargs)
         return self
     @abstractmethod
     def partial_forward(self, src:Tensor) -> Tensor:
