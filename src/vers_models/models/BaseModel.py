@@ -29,9 +29,6 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
-from typing import Optional, Set, Type, Union
-
-
 class InvalidConfigError(Exception):
     """Exception raised when a model config file or override is invalid."""
 
@@ -89,6 +86,7 @@ class BaseModel(ABC, nn.Module):
                 if "vers-models" in pyproject.read_text(encoding="utf-8"):
                     return True
         return (path / cls.LANGS_ROOT_DIR_NAME).is_dir() and (path / cls.MODEL_ROOT_DIR_NAME).is_dir()
+
     @classmethod
     def get_root_dir(cls, work_dir: str | Path | None = None) -> tuple[Path, int]:
         """Resolve the workspace root directory without unbounded traversal."""
@@ -111,9 +109,11 @@ class BaseModel(ABC, nn.Module):
                 )
             cwd = parent
             relative_to_root += 1
+
     @classmethod
     def _packaged_configs_dir(cls) -> Path:
         return Path(str(resources.files("vers_models.configs")))
+
     @classmethod
     def solve_paths(
         cls,
@@ -139,6 +139,7 @@ class BaseModel(ABC, nn.Module):
             configs_root,
             model_root,
         )
+
     @classmethod
     def default_config(cls) -> dict[str, Any]:
         config_resource = resources.files("vers_models.configs").joinpath(f"{cls.__name__}.json")
@@ -146,6 +147,7 @@ class BaseModel(ABC, nn.Module):
             raise FileNotFoundError(f"Packaged config file {cls.__name__}.json was not found")
         with config_resource.open("r", encoding="utf-8") as f:
             return json.load(f)
+
     @classmethod
     def format_model_help(cls) -> str:
         config = cls.default_config()
@@ -157,6 +159,7 @@ class BaseModel(ABC, nn.Module):
             else:
                 lines.append(f"  --{key}: default={val!r} ({type(val).__name__})")
         return "\n".join(lines)
+
     def set_paths(
         self,
         raise_twice: bool = True,
@@ -204,6 +207,7 @@ class BaseModel(ABC, nn.Module):
                     raise FileExistsError(
                         f"Checkpoints directory {self.checkpoints_dir} already exists."
                     ) from e
+
     def read_config(
         self,
         config_path: str | Path | None = None,
@@ -265,6 +269,7 @@ class BaseModel(ABC, nn.Module):
         config["class_name"] = self.__class__.__name__
         config.setdefault("pretrained", False)
         return config
+
     @staticmethod
     def jsonify_types(obj: Any) -> Any:
         if isinstance(obj, Path):
@@ -276,6 +281,7 @@ class BaseModel(ABC, nn.Module):
         if isinstance(obj, torch.device):
             return None
         raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
+
     @abstractmethod
     def __init__(self, **kwargs: Any):
         super().__init__()
@@ -302,6 +308,7 @@ class BaseModel(ABC, nn.Module):
         self.params: dict[str, Any] = self.read_config(**kwargs)
         self._current_input_lang: Language | None = None
         self._current_output_lang: Language | None = None
+
     def _unique_run_timestamp(self, model_root: Path) -> str:
         base = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         candidate = base
@@ -310,6 +317,7 @@ class BaseModel(ABC, nn.Module):
             candidate = f"{base}_{idx}"
             idx += 1
         return candidate
+
     def allocate_new_run_dir(self, raise_twice: bool = False) -> Path:
         """Assign a fresh timestamped model_dir (used when saving a fine-tuned model)."""
         self.start_datetime = datetime.now()
@@ -321,6 +329,7 @@ class BaseModel(ABC, nn.Module):
         if raise_twice and self.model_dir.exists():
             raise FileExistsError(f"Model directory {self.model_dir} already exists.")
         return self.model_dir
+
     def save(self) -> tuple[Path, Path]:
         """Save model weights, optimizer/criterion state, and params.json to model_dir."""
         self.model_dir.mkdir(parents=True, exist_ok=True)
@@ -345,6 +354,7 @@ class BaseModel(ABC, nn.Module):
 
         logger.info("Model and parameters saved to %s", self.model_dir)
         return model_path, params_path
+
     @staticmethod
     def ensure_compatibility(
         model_s: Path | Iterable[Path],
@@ -367,6 +377,7 @@ class BaseModel(ABC, nn.Module):
                 return model
 
         return None
+
     @classmethod
     def load(
         cls,
@@ -452,6 +463,7 @@ class BaseModel(ABC, nn.Module):
             )
 
         return model, params, model_dir
+
     @classmethod
     def load_with_languages(
         cls,
@@ -478,15 +490,18 @@ class BaseModel(ABC, nn.Module):
         )
         model.set_current_languages(input_lang, output_lang)
         return model, params, model_dir
+
     def set_current_languages(self, input_lang: Language, output_lang: Language) -> None:
         self._current_input_lang = input_lang
         self._current_output_lang = output_lang
+
     def to_tensor(self, src: ndarray | list | Tensor) -> Tensor:
         if isinstance(src, (ndarray, list)):
             return torch.tensor(src, dtype=torch.long, device=self.device)
         if isinstance(src, Tensor):
             return src.to(self.device)
         raise TypeError("src must be a numpy array, list, or torch tensor")
+
     def handle_unknown_tokens(self, src: ndarray | list | Tensor, lang: Language) -> Tensor:
         """Return a tensor copy with out-of-range or negative token IDs replaced by UNK_ID."""
         tensor = self.to_tensor(src).clone()
@@ -497,6 +512,7 @@ class BaseModel(ABC, nn.Module):
             logger.warning("Replaced %d out-of-vocabulary token(s) with UNK_ID", int(mask.sum().item()))
             tensor[mask] = lang.UNK_ID
         return tensor
+
     def _merge_vocabularies(self, old_lang: Language, new_lang: Language) -> Language:
         """Extend old_lang deterministically with new tokens from new_lang while preserving old IDs."""
         if new_lang.n_tokens >= old_lang.n_tokens:
@@ -523,12 +539,14 @@ class BaseModel(ABC, nn.Module):
 
         merged_lang.max_length = max(old_lang.max_length, new_lang.max_length)
         return merged_lang
+
     def _create_vocab_mapping(self, old_lang: Language, new_lang: Language) -> dict[int, int]:
         return {
             old_idx: new_lang.token2index[token]
             for old_idx, token in old_lang.index2token.items()
             if token in new_lang.token2index
         }
+
     def _resize_embedding_layer(
         self,
         embedding_layer: nn.Embedding,
@@ -557,6 +575,7 @@ class BaseModel(ABC, nn.Module):
                 new_embedding.weight[pad_idx].zero_()
 
         return new_embedding
+
     def _resize_linear_layer(
         self,
         linear_layer: nn.Linear,
@@ -602,6 +621,7 @@ class BaseModel(ABC, nn.Module):
                             new_linear.bias[new_idx] = linear_layer.bias[old_idx]
 
         return new_linear
+
     def to(self, *args: Any, **kwargs: Any) -> Self:
         if args and isinstance(args[0], (str, torch.device)):
             self.device = torch.device(args[0])
@@ -609,19 +629,101 @@ class BaseModel(ABC, nn.Module):
             self.device = torch.device(kwargs["device"])
         super().to(*args, **kwargs)
         return self
+
     @abstractmethod
-    def partial_forward(self, src:Tensor) -> Tensor:
-        """Perform a forward pass on the source tensor only, typically used for encoder-only models."""
-        raise NotImplementedError("Partial forward method not implemented")
+    def partial_forward(self, src: Tensor) -> Tensor: ...
+
     @abstractmethod
-    def forward(self, src:Tensor, trg:Tensor) -> Tensor:
-        raise NotImplementedError("Forward method not implemented")
+    def forward(self, src: Tensor, trg: Tensor) -> Tensor: ...
+
+    @abstractmethod
+    def _compute_loss(self, src: Tensor, trg: Tensor) -> Tensor: ...
+
+    @abstractmethod
+    def _rebuild_optimizer(self) -> None: ...
+
+    @abstractmethod
+    def expand_vocabulary(
+        self,
+        new_input_size: int | None = None,
+        new_output_size: int | None = None,
+        input_mapping: dict[int, int] | None = None,
+        output_mapping: dict[int, int] | None = None,
+        preserve_weights: bool = True,
+        init_std: float = 0.1,
+    ) -> Self: ...
+
+    def _on_lengths_updated(self) -> None:
+        pass
+
+    def finetune(
+        self,
+        new_input_lang: Language,
+        new_output_lang: Language,
+        preserve_weights: bool = True,
+        init_std: float = 0.1,
+    ) -> Self:
+        """Adapt the model to new/extended input and output vocabularies and sequence lengths."""
+        if preserve_weights:
+            merged_input_lang = (
+                self._merge_vocabularies(self._current_input_lang, new_input_lang)
+                if self._current_input_lang is not None
+                else new_input_lang
+            )
+            merged_output_lang = (
+                self._merge_vocabularies(self._current_output_lang, new_output_lang)
+                if self._current_output_lang is not None
+                else new_output_lang
+            )
+
+            if self._current_input_lang is not None:
+                input_mapping = self._create_vocab_mapping(self._current_input_lang, merged_input_lang)
+            else:
+                min_in = min(self.input_size, merged_input_lang.n_tokens)
+                input_mapping = {i: i for i in range(min_in)}
+
+            if self._current_output_lang is not None:
+                output_mapping = self._create_vocab_mapping(self._current_output_lang, merged_output_lang)
+            else:
+                min_out = min(self.output_size, merged_output_lang.n_tokens)
+                output_mapping = {i: i for i in range(min_out)}
+
+            self.expand_vocabulary(
+                new_input_size=merged_input_lang.n_tokens,
+                new_output_size=merged_output_lang.n_tokens,
+                input_mapping=input_mapping,
+                output_mapping=output_mapping,
+                preserve_weights=True,
+                init_std=init_std,
+            )
+            self.set_current_languages(merged_input_lang, merged_output_lang)
+            new_in_len = max(int(self.params.get("max_input_length", 0)), merged_input_lang.max_length)
+            new_out_len = max(int(self.params.get("max_output_length", 0)), merged_output_lang.max_length)
+        else:
+            self.expand_vocabulary(
+                new_input_size=new_input_lang.n_tokens,
+                new_output_size=new_output_lang.n_tokens,
+                preserve_weights=False,
+                init_std=init_std,
+            )
+            self.set_current_languages(new_input_lang, new_output_lang)
+            new_in_len = new_input_lang.max_length
+            new_out_len = new_output_lang.max_length
+
+        self.max_input_length = new_in_len
+        self.max_output_length = new_out_len
+        self.params["max_input_length"] = new_in_len
+        self.params["max_output_length"] = new_out_len
+        self._on_lengths_updated()
+        return self
+
     def predict(
-            self,
-            src:Union[ndarray, list, Tensor, DataLoader],
-            lang_output:Language,
-            batch_mode: bool = False
-    ) -> Union[Iterable[str], Iterable[Iterable[str]]]:
+        self,
+        src: ndarray | list | Tensor | DataLoader,
+        lang_output: Language,
+        batch_mode: bool = False,
+    ) -> list[str] | list[list[str]]:
+        """Predict output token sequences for a single input, batch, or DataLoader."""
         self.eval()
 
         if isinstance(src, DataLoader):
@@ -630,57 +732,155 @@ class BaseModel(ABC, nn.Module):
         if batch_mode:
             return self._predict_batch(src, lang_output)
 
-        src = self.to_tensor(src)
-        return self._predict_single(src, lang_output)
-    @abstractmethod
-    def _predict_single(self, src: Tensor, lang_output: Language) -> Iterable[str]:
-        raise NotImplementedError("_predict_single method not implemented")
-    def _predict_batch(self, src: Tensor, lang_output: Language) -> Iterable[Iterable[str]]:
-        raise NotImplementedError("_predict_batch method not implemented")
-    def _handle_dataloader_input(self, src: DataLoader, lang_output: Language):
-        return [
-            self.predict(batch, lang_output, batch_mode=True)
-            for batch in src
-        ]
-    def _process_batch_input(self, src: Tensor) -> Tensor:
-        src = self.to_tensor(src)
-        if src.dim() == 1:
-            src = src.unsqueeze(0)
-        return src
-    @abstractmethod
-    def do_train(
-            self,
-            device:torch.device,
-            dataloader:DataLoader,
-            num_epochs:int = 10,
-            eval_every: Optional[int] = None,
-            eval_fn: Optional[callable] = None,
-            eval_args: Optional[dict] = None,
-            from_epoch: int = 0,
-            **kwargs,
-    ):
-        raise NotImplementedError("Train method not implemented")
-    @abstractmethod
-    def finetune(
-            self,
-            new_input_lang: "Language",
-            new_output_lang: "Language",
-            preserve_weights: bool = True,
-            init_std: float = 0.1
-    ):
-        """Fine-tune the model for new languages by adjusting layer sizes and preserving weights."""
-        raise NotImplementedError("Finetune method not implemented")
-    def __del__(self):
-        """Clean up the model directory and checkpoints directory if they are empty."""
-        with suppress(AttributeError, OSError, KeyboardInterrupt):
-            if (hasattr(self, 'model_dir') and self.model_dir.exists() and
-                not any(self.model_dir.iterdir())):
-                self.model_dir.rmdir()
+        src_tensor = self.to_tensor(src)
+        return self._predict_single(src_tensor, lang_output)
 
-            if (hasattr(self, 'checkpoints_dir') and self.checkpoints_dir.exists() and
-                not any(self.checkpoints_dir.iterdir())):
+    @abstractmethod
+    def _predict_single(self, src: Tensor, lang_output: Language) -> list[str]: ...
+
+    @abstractmethod
+    def _predict_batch(
+        self,
+        src: list | ndarray | Tensor,
+        lang_output: Language,
+    ) -> list[list[str]]: ...
+
+    def _handle_dataloader_input(self, src: DataLoader, lang_output: Language) -> list[list[str]]:
+        results: list[list[str]] = []
+        for batch in src:
+            batch_src = batch[0] if isinstance(batch, (list, tuple)) else batch
+            results.extend(self._predict_batch(batch_src, lang_output))
+        return results
+
+    def _process_batch_input(self, src: list | ndarray | Tensor) -> Tensor:
+        src_tensor = self.to_tensor(src)
+        if src_tensor.dim() == 1:
+            src_tensor = src_tensor.unsqueeze(0)
+        return src_tensor
+
+    def _create_scheduler(self, total_steps: int) -> torch.optim.lr_scheduler.LRScheduler | None:
+        use_scheduler = bool(self.params.get("use_scheduler", False))
+        if not use_scheduler or self.optimizer is None or total_steps <= 0:
+            return None
+
+        warmup_steps = max(0, int(self.params.get("warmup_steps", 0)))
+
+        def lr_lambda(step: int) -> float:
+            if warmup_steps > 0 and step < warmup_steps:
+                return float(step + 1) / float(warmup_steps)
+            if total_steps <= warmup_steps:
+                return 1.0
+            progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+            progress = min(1.0, max(0.0, progress))
+            return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+        return torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda=lr_lambda)
+
+    def do_train(
+        self,
+        device: torch.device,
+        dataloader: DataLoader,
+        num_epochs: int = 10,
+        eval_every: int | None = None,
+        eval_fn: Callable[..., Any] | None = None,
+        eval_args: dict[str, Any] | None = None,
+        from_epoch: int = 0,
+        gradient_accumulation_steps: int = 1,
+        max_grad_norm: float | None = None,
+        **kwargs: Any,
+    ) -> tuple[Self, list[float], list[Any]]:
+        """Unified training loop supporting AMP, gradient accumulation, clipping, and scheduling."""
+        if gradient_accumulation_steps < 1:
+            raise ValueError("gradient_accumulation_steps must be >= 1")
+        if self.optimizer is None:
+            self._rebuild_optimizer()
+        assert self.optimizer is not None
+
+        losses: list[float] = []
+        evals: list[Any] = []
+
+        num_batches = len(dataloader)
+        if num_epochs <= 0 or num_batches == 0:
+            return self, losses, evals
+
+        device = torch.device(device)
+        use_amp = device.type == "cuda"
+        scaler = torch.amp.GradScaler("cuda") if use_amp else None
+
+        grad_norm = max_grad_norm if max_grad_norm is not None else self.params.get("max_grad_norm")
+        steps_per_epoch = math.ceil(num_batches / gradient_accumulation_steps)
+        scheduler = self._create_scheduler(steps_per_epoch * num_epochs)
+
+        self.train()
+        pbar = trange(1 + from_epoch, num_epochs + 1 + from_epoch, desc="Epochs", unit="epoch")
+        for epoch in pbar:
+            epoch_loss = 0.0
+            self.optimizer.zero_grad(set_to_none=True)
+
+            for batch_idx, (src, trg) in enumerate(dataloader):
+                src = src.to(device, non_blocking=True)
+                trg = trg.to(device, non_blocking=True)
+
+                is_last_batch = (batch_idx + 1) == num_batches
+                should_step = ((batch_idx + 1) % gradient_accumulation_steps == 0) or is_last_batch
+                if is_last_batch and (batch_idx + 1) % gradient_accumulation_steps != 0:
+                    window_size = (batch_idx + 1) % gradient_accumulation_steps
+                else:
+                    window_size = gradient_accumulation_steps
+
+                with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+                    loss = self._compute_loss(src, trg)
+                    scaled_loss = loss / window_size
+
+                epoch_loss += float(loss.item())
+
+                if scaler is not None:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+
+                if should_step:
+                    if scaler is not None:
+                        if grad_norm is not None and grad_norm > 0:
+                            scaler.unscale_(self.optimizer)
+                            torch.nn.utils.clip_grad_norm_(self.parameters(), float(grad_norm))
+                        scaler.step(self.optimizer)
+                        scaler.update()
+                    else:
+                        if grad_norm is not None and grad_norm > 0:
+                            torch.nn.utils.clip_grad_norm_(self.parameters(), float(grad_norm))
+                        self.optimizer.step()
+
+                    if scheduler is not None:
+                        scheduler.step()
+                    self.optimizer.zero_grad(set_to_none=True)
+
+            avg_loss = epoch_loss / num_batches
+            losses.append(avg_loss)
+
+            if eval_every and eval_fn and epoch % eval_every == 0:
+                eval_result = eval_fn(**(eval_args or {}))
+                evals.append(eval_result)
+                self.train()
+                pbar.set_postfix(loss=avg_loss)
+            else:
+                pbar.set_postfix(loss=avg_loss)
+
+        return self, losses, evals
+
+    def __del__(self) -> None:
+        with suppress(AttributeError, OSError, KeyboardInterrupt):
+            if hasattr(self, "model_dir") and self.model_dir.exists() and not any(self.model_dir.iterdir()):
+                self.model_dir.rmdir()
+            if (
+                hasattr(self, "checkpoints_dir")
+                and self.checkpoints_dir.exists()
+                and not any(self.checkpoints_dir.iterdir())
+            ):
                 self.checkpoints_dir.rmdir()
-    def __repr__(self):
+
+    def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.params})"
-    def __str__(self):
+
+    def __str__(self) -> str:
         return f"{self.__class__.__name__}({self.params})"

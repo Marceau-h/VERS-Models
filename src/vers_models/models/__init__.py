@@ -2,12 +2,12 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 from .BaseModel import BaseModel, InvalidConfigError
+from .S2SMultiHeadAttn import S2SMultiHeadAttn
 from .S2SNoAttn import S2SNoAttn
 from .Transfo import Transfo
-from .S2SMultiHeadAttn import S2SMultiHeadAttn
 
 models: dict[str, type[BaseModel]] = {
-    "base": BaseModel,
+    "base": BaseModel,  # type: ignore[type-abstract]
     "no_attn": S2SNoAttn,
     "transfo": Transfo,
     "multi_head_attn": S2SMultiHeadAttn,
@@ -16,7 +16,8 @@ models: dict[str, type[BaseModel]] = {
 __all__ = [
     "BaseModel",
     "InvalidConfigError",
-    "models",
+    "S2SMultiHeadAttn",
     "S2SNoAttn",
     "Transfo",
+    "models",
 ]
