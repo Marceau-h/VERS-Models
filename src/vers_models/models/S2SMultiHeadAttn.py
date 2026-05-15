@@ -1,98 +1,150 @@
 # SPDX-FileCopyrightText: 2025-present Marceau <git@marceau-h.fr>
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-from typing import Union, Iterable, Optional
+from typing import Any, ClassVar, Self
 
-from numpy import ndarray
 import torch
-from torch import nn, Tensor
-from torch.nn import functional as F
+from numpy import ndarray
+from torch import Tensor, nn
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+
+try:
+    from ..Language import PAD_ID, Language
+    from .BaseModel import BaseModel, InvalidConfigError
+except ImportError:
+    from vers_models.Language import PAD_ID, Language
+    from vers_models.models.BaseModel import BaseModel, InvalidConfigError
+
+
+from collections.abc import Iterable
+from typing import Optional, Union
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import trange
 
-try:
-    from .BaseModel import BaseModel
-    from ..Language import Language, PAD_ID
-except ImportError:
-    from vers_models.models.BaseModel import BaseModel
-    from vers_models.Language import Language, PAD_ID
 
 class S2SMultiHeadAttn(BaseModel):
+    """Bidirectional LSTM encoder + LSTM decoder with multi-head cross-attention."""
 
-    def __init__(self, **kwargs):
+    ALLOWED_KEYS: ClassVar[set[str]] = {
+        "input_size",
+        "output_size",
+        "max_input_length",
+        "max_output_length",
+        "embed_size",
+        "hidden_size",
+        "num_layers",
+        "lr",
+        "teacher_forcing_ratio",
+        "num_heads",
+        "max_grad_norm",
+        "use_scheduler",
+        "warmup_steps",
+    }
+
+    def __init__(self, **kwargs: Any):
         super().__init__(**kwargs)
 
-        self.input_size = self.params["input_size"]
-        self.output_size = self.params["output_size"]
-        self.embed_size = self.params["embed_size"]
-        self.hidden_size = self.params["hidden_size"]
-        self.num_layers = self.params["num_layers"]
-        self.lr = self.params["lr"]
-        self.teacher_forcing_ratio = self.params["teacher_forcing_ratio"]
-        self.num_heads = self.params["num_heads"]
-        self.max_input_length =self.params["max_input_length"]
-        self.max_output_length = self.params["max_output_length"]
+        self.input_size: int = int(self.params["input_size"])
+        self.output_size: int = int(self.params["output_size"])
+        self.embed_size: int = int(self.params["embed_size"])
+        self.hidden_size: int = int(self.params["hidden_size"])
+        self.num_layers: int = int(self.params["num_layers"])
+        self.lr: float = float(self.params["lr"])
+        self.teacher_forcing_ratio: float = float(self.params["teacher_forcing_ratio"])
+        self.num_heads: int = int(self.params["num_heads"])
+        self.max_input_length: int = int(self.params["max_input_length"])
+        self.max_output_length: int = int(self.params["max_output_length"])
 
+        if (self.hidden_size * 2) % self.num_heads != 0:
+            raise InvalidConfigError(
+                f"hidden_size * 2 ({self.hidden_size * 2}) must be divisible by num_heads ({self.num_heads})"
+            )
 
-        self.encoder_embedding = nn.Embedding(self.input_size, self.embed_size)
+        self.encoder_embedding = nn.Embedding(self.input_size, self.embed_size, padding_idx=PAD_ID)
         self.encoder_lstm = nn.LSTM(
             self.embed_size,
             self.hidden_size,
             num_layers=self.num_layers,
             bidirectional=True,
-            batch_first=True
+            batch_first=True,
         )
 
-        self.decoder_embedding = nn.Embedding(self.output_size, self.embed_size)
+        self.decoder_embedding = nn.Embedding(self.output_size, self.embed_size, padding_idx=PAD_ID)
         self.decoder_lstm = nn.LSTM(
-            self.embed_size, self.hidden_size * 2,
+            self.embed_size,
+            self.hidden_size * 2,
             num_layers=self.num_layers,
-            batch_first=True
+            batch_first=True,
         )
         self.multihead_attn = nn.MultiheadAttention(self.hidden_size * 2, self.num_heads, batch_first=True)
+
+        # Concatenation of decoder output (hidden_size * 2) + attention context (hidden_size * 2).
         self.fc_out = nn.Linear(self.hidden_size * 4, self.output_size)
 
         self.optimizer = torch.optim.Adam(self.parameters(), lr=self.lr)
-        self.criterion = nn.CrossEntropyLoss(ignore_index=0)
-
-    def partial_forward(self, src:Tensor) -> Tensor:
-        """Return encoder outputs as latent representation for given input sequence."""
-        self.eval()
-        with torch.inference_mode():
-            embedded_src = self.encoder_embedding(src)
-            encoder_outputs, (_hidden, _cell) = self.encoder_lstm(embedded_src)
-        return encoder_outputs
-
-    def forward(self, src:Tensor, trg:Tensor) -> Tensor:
-        batch_size, trg_len = trg.size()
-        trg_vocab_size = self.fc_out.out_features
-
-        outputs = torch.zeros(batch_size, trg_len, trg_vocab_size, device=src.device)
-
+        self.criterion = nn.CrossEntropyLoss(ignore_index=PAD_ID)
+    @staticmethod
+    def _make_src_key_padding_mask(src: Tensor) -> Tensor:
+        mask = src == PAD_ID
+        all_pad = mask.all(dim=1)
+        if all_pad.any():
+            mask = mask.clone()
+            mask[all_pad, 0] = False
+        return mask
+    def _encode(self, src: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        batch_size, src_len = src.shape
         embedded_src = self.encoder_embedding(src)
-        encoder_outputs, (hidden, cell) = self.encoder_lstm(embedded_src)
+        lengths = (src != PAD_ID).sum(dim=1).clamp(min=1).cpu()
+        packed = pack_padded_sequence(embedded_src, lengths, batch_first=True, enforce_sorted=False)
+        packed_outputs, (hidden, cell) = self.encoder_lstm(packed)
+        encoder_outputs, _ = pad_packed_sequence(packed_outputs, batch_first=True, total_length=src_len)
 
         hidden = hidden.view(self.num_layers, 2, batch_size, self.hidden_size)
         hidden = torch.cat([hidden[:, 0, :, :], hidden[:, 1, :, :]], dim=2)
         cell = cell.view(self.num_layers, 2, batch_size, self.hidden_size)
         cell = torch.cat([cell[:, 0, :, :], cell[:, 1, :, :]], dim=2)
+        src_key_padding_mask = self._make_src_key_padding_mask(src)
+        return encoder_outputs, hidden, cell, src_key_padding_mask
+    def partial_forward(self, src: Tensor) -> Tensor:
+        self.eval()
+        src = self._process_batch_input(src)
+        with torch.inference_mode():
+            encoder_outputs, _, _, _ = self._encode(src)
+        return encoder_outputs
+    def forward(self, src: Tensor, trg: Tensor, use_teacher_forcing: bool | None = None) -> Tensor:
+        if use_teacher_forcing is None:
+            use_teacher_forcing = self.training
 
-        input = trg[:, 0]
+        batch_size, trg_len = trg.size()
+        trg_vocab_size = self.fc_out.out_features
+        outputs = torch.zeros(batch_size, trg_len, trg_vocab_size, device=src.device)
+
+        encoder_outputs, hidden, cell, src_key_padding_mask = self._encode(src)
+        input_ = trg[:, 0]
 
         for t in range(1, trg_len):
-            embedded_trg = self.decoder_embedding(input).unsqueeze(1)
-
+            embedded_trg = self.decoder_embedding(input_).unsqueeze(1)
             output, (hidden, cell) = self.decoder_lstm(embedded_trg, (hidden, cell))
-            attn_output, _ = self.multihead_attn(output, encoder_outputs, encoder_outputs)
+            attn_output, _ = self.multihead_attn(
+                output,
+                encoder_outputs,
+                encoder_outputs,
+                key_padding_mask=src_key_padding_mask,
+            )
             combined = torch.cat((output.squeeze(1), attn_output.squeeze(1)), dim=1)
             prediction = self.fc_out(combined)
             outputs[:, t, :] = prediction
 
-            teacher_force = torch.rand(1).item() < self.teacher_forcing_ratio
-            input = trg[:, t] if teacher_force else prediction.argmax(1)
+            teacher_force = use_teacher_forcing and (torch.rand(1).item() < self.teacher_forcing_ratio)
+            input_ = trg[:, t] if teacher_force else prediction.argmax(1)
 
         return outputs
-
+    def _compute_loss(self, src: Tensor, trg: Tensor) -> Tensor:
+        assert self.criterion is not None
+        output = self(src, trg)
+        output_dim = output.shape[-1]
+        return self.criterion(output[:, 1:].reshape(-1, output_dim), trg[:, 1:].reshape(-1))
     def _predict_single(self, src: Tensor, lang_output: Language) -> Iterable[str]:
         self.eval()
         src = self.to_tensor(src)
@@ -129,7 +181,6 @@ class S2SMultiHeadAttn(BaseModel):
                 input_.fill_(predicted_token)
 
         return [lang_output.index2token[token] for token in outputs]
-
     def _predict_batch(self, src: Union[list, ndarray, Tensor], lang_output: Language) -> Iterable[Iterable[str]]:
         src = self._process_batch_input(src)
         batch_size = src.size(0)
@@ -182,7 +233,6 @@ class S2SMultiHeadAttn(BaseModel):
                 all_results.append(result)
 
             return all_results
-
     def do_train(
             self,
             device:torch.device,
@@ -233,7 +283,6 @@ class S2SMultiHeadAttn(BaseModel):
                 pbar.set_postfix({"loss": losses[-1]})
 
         return self, losses, evals
-
     def finetune(
             self,
             new_input_lang: Language,
@@ -300,5 +349,3 @@ class S2SMultiHeadAttn(BaseModel):
         self.set_current_languages(merged_input_lang, merged_output_lang)
         
         return self
-
-
