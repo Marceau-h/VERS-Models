@@ -2,21 +2,24 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import math
-from typing import Union, Optional, List, Iterable
+from typing import Any, ClassVar, Self
 
-from numpy import ndarray
 import torch
-from torch import nn, Tensor
+from numpy import ndarray
+from torch import Tensor, nn
 from torch.nn import Transformer
-from torch.utils.data import DataLoader
-from tqdm import trange
 
 try:
+    from ..Language import PAD_ID, Language
     from .BaseModel import BaseModel, InvalidConfigError
-    from ..Language import Language, PAD_ID
 except ImportError:
+    from vers_models.Language import PAD_ID, Language
     from vers_models.models.BaseModel import BaseModel, InvalidConfigError
-    from vers_models.Language import Language, PAD_ID
+
+from collections.abc import Iterable
+from typing import List, Optional, Union
+from torch.utils.data import DataLoader
+from tqdm import trange
 
 
 class PositionalEncoding(nn.Module):
@@ -59,25 +62,53 @@ class PositionalEncoding(nn.Module):
 
 
 class Transfo(BaseModel):
-    def __init__(self, **kwargs):
+    """Encoder-decoder Transformer for sequence-to-sequence tasks."""
+
+    ALLOWED_KEYS: ClassVar[set[str]] = {
+        "input_size",
+        "output_size",
+        "max_input_length",
+        "max_output_length",
+        "embed_size",
+        "dropout",
+        "num_heads",
+        "num_encoder_layers",
+        "num_decoder_layers",
+        "ff_dim",
+        "lr",
+        "max_grad_norm",
+        "use_scheduler",
+        "warmup_steps",
+    }
+
+    def __init__(self, **kwargs: Any):
         super().__init__(**kwargs)
 
-        self.embed_size = self.params["embed_size"]
-        self.input_size = self.params["input_size"]
-        self.output_size = self.params["output_size"]
-        self.max_input_length = self.params["max_input_length"]
-        self.max_output_length = self.params["max_output_length"]
-        self.dropout = self.params["dropout"]
-        self.num_heads = self.params["num_heads"]
-        self.num_encoder_layers = self.params["num_encoder_layers"]
-        self.num_decoder_layers = self.params["num_decoder_layers"]
-        self.ff_dim = self.params["ff_dim"]
-        self.lr = self.params["lr"]
+        self.embed_size: int = int(self.params["embed_size"])
+        self.input_size: int = int(self.params["input_size"])
+        self.output_size: int = int(self.params["output_size"])
+        self.max_input_length: int = int(self.params["max_input_length"])
+        self.max_output_length: int = int(self.params["max_output_length"])
+        self.dropout: float = float(self.params["dropout"])
+        self.num_heads: int = int(self.params["num_heads"])
+        self.num_encoder_layers: int = int(self.params["num_encoder_layers"])
+        self.num_decoder_layers: int = int(self.params["num_decoder_layers"])
+        self.ff_dim: int = int(self.params["ff_dim"])
+        self.lr: float = float(self.params["lr"])
 
-        self.src_tok_embed = nn.Embedding(self.input_size, self.embed_size)
-        self.tgt_tok_embed = nn.Embedding(self.output_size, self.embed_size)
+        if self.embed_size % 2 != 0:
+            raise InvalidConfigError(f"embed_size must be even, got {self.embed_size}")
+        if self.embed_size % self.num_heads != 0:
+            raise InvalidConfigError(
+                f"embed_size ({self.embed_size}) must be divisible by num_heads ({self.num_heads})"
+            )
+
+        self.src_tok_embed = nn.Embedding(self.input_size, self.embed_size, padding_idx=PAD_ID)
+        self.tgt_tok_embed = nn.Embedding(self.output_size, self.embed_size, padding_idx=PAD_ID)
         self.embed_scale = math.sqrt(self.embed_size)
-        self.pos_encoder = PositionalEncoding(self.embed_size, self.dropout, self.max_input_length)
+        # Saved Language arrays include SOS and EOS, so max sequence length is max_length + 2.
+        pe_max_len = max(self.max_input_length, self.max_output_length) + 2
+        self.pos_encoder = PositionalEncoding(self.embed_size, self.dropout, pe_max_len)
 
         self.transformer = Transformer(
             d_model=self.embed_size,
@@ -86,31 +117,34 @@ class Transfo(BaseModel):
             num_decoder_layers=self.num_decoder_layers,
             dim_feedforward=self.ff_dim,
             dropout=self.dropout,
-            batch_first=True
+            batch_first=True,
         )
         self.fc_out = nn.Linear(self.embed_size, self.output_size)
         self.src_pad_idx = PAD_ID
 
         self.optimizer = torch.optim.Adam(self.parameters(), lr=self.lr)
-        self.criterion = nn.CrossEntropyLoss(ignore_index=0)
-
-
+        self.criterion = nn.CrossEntropyLoss(ignore_index=PAD_ID)
+    def _on_lengths_updated(self) -> None:
+        self.pos_encoder.ensure_max_len(max(self.max_input_length, self.max_output_length) + 2)
     def make_src_key_padding_mask(self, src: Tensor) -> Tensor:
-        return src == self.src_pad_idx
-
+        mask = src == self.src_pad_idx
+        all_pad = mask.all(dim=1)
+        if all_pad.any():
+            mask = mask.clone()
+            mask[all_pad, 0] = False
+        return mask
     def make_tgt_mask(self, tgt: Tensor) -> Tensor:
+        """Generate boolean causal mask where True blocks attention to future positions."""
         seq_len = tgt.size(1)
-        return self.transformer.generate_square_subsequent_mask(seq_len).to(tgt.device)
-
-    def partial_forward(self, src:Tensor) -> Tensor:
-        """Return encoder memory as latent representation for given input sequence."""
+        return torch.triu(torch.ones(seq_len, seq_len, device=tgt.device, dtype=torch.bool), diagonal=1)
+    def partial_forward(self, src: Tensor) -> Tensor:
         self.eval()
+        src = self._process_batch_input(src)
         with torch.inference_mode():
             src_mask = self.make_src_key_padding_mask(src)
             embed_src = self.pos_encoder(self.src_tok_embed(src) * self.embed_scale)
             memory = self.transformer.encoder(embed_src, src_key_padding_mask=src_mask)
         return memory
-
     def forward(self, src: Tensor, tgt: Tensor) -> Tensor:
         src_mask = self.make_src_key_padding_mask(src)
         tgt_mask = self.make_src_key_padding_mask(tgt)
@@ -125,10 +159,16 @@ class Transfo(BaseModel):
             src_key_padding_mask=src_mask,
             tgt_key_padding_mask=tgt_mask,
             memory_key_padding_mask=src_mask,
-            tgt_mask=subsequent_mask
+            tgt_mask=subsequent_mask,
+            tgt_is_causal=True,
         )
         return self.fc_out(out)
-
+    def _compute_loss(self, src: Tensor, trg: Tensor) -> Tensor:
+        assert self.criterion is not None
+        decoder_input = trg[:, :-1]
+        target = trg[:, 1:]
+        output = self(src, decoder_input)
+        return self.criterion(output.reshape(-1, output.shape[-1]), target.reshape(-1))
     def _predict_single(self, src: Tensor, lang_output: Language) -> Iterable[str]:
         self.eval()
         src = self.to_tensor(src)
@@ -156,7 +196,6 @@ class Transfo(BaseModel):
                     break
 
             return [lang_output.index2token[idx] for idx in outputs]
-
     def _predict_batch(self, src: Union[list, ndarray, Tensor], lang_output: Language) -> List[List[str]]:
         """Optimized batch prediction processing all sequences simultaneously."""
         src = self._process_batch_input(src)
@@ -219,7 +258,6 @@ class Transfo(BaseModel):
                 all_results.append(result)
 
             return all_results
-
     def do_train(
             self,
             device:torch.device,
@@ -271,7 +309,6 @@ class Transfo(BaseModel):
                     evals.append(eval_fn(self, **eval_args))
 
         return self, losses, evals
-
     def finetune(
             self,
             new_input_lang: Language,
