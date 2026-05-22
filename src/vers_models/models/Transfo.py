@@ -12,29 +12,50 @@ from torch.utils.data import DataLoader
 from tqdm import trange
 
 try:
-    from .BaseModel import BaseModel
+    from .BaseModel import BaseModel, InvalidConfigError
     from ..Language import Language, PAD_ID
 except ImportError:
-    from vers_models.models.BaseModel import BaseModel
+    from vers_models.models.BaseModel import BaseModel, InvalidConfigError
     from vers_models.Language import Language, PAD_ID
 
 
 class PositionalEncoding(nn.Module):
-    """Positional encoding for batch_first=True (input shape: [batch_size, seq_len, embed_dim])."""
+    """Sinusoidal positional encoding for batch_first tensors [batch, seq_len, d_model]."""
+
+    pe: Tensor
+
     def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 5000):
         super().__init__()
+        if d_model % 2 != 0:
+            raise InvalidConfigError(f"embed_size (d_model) must be even for PositionalEncoding, got {d_model}")
+        self.d_model = d_model
         self.dropout = nn.Dropout(p=dropout)
+        self.register_buffer(
+            "pe",
+            self._build_pe(max_len, d_model, torch.device("cpu"), torch.float32),
+            persistent=False,
+        )
 
-        position = torch.arange(max_len).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))
-        pe = torch.zeros(1, max_len, d_model)
+    @staticmethod
+    def _build_pe(max_len: int, d_model: int, device: torch.device, dtype: torch.dtype) -> Tensor:
+        position = torch.arange(max_len, device=device, dtype=torch.float32).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2, device=device, dtype=torch.float32) * (-math.log(10000.0) / d_model)
+        )
+        pe = torch.zeros(1, max_len, d_model, device=device, dtype=torch.float32)
         pe[0, :, 0::2] = torch.sin(position * div_term)
         pe[0, :, 1::2] = torch.cos(position * div_term)
-        self.register_buffer('pe', pe)
+        return pe.to(dtype=dtype)
+
+    def ensure_max_len(self, max_len: int) -> None:
+        if max_len > self.pe.size(1):
+            self.pe = self._build_pe(max_len, self.d_model, self.pe.device, self.pe.dtype)
 
     def forward(self, x: Tensor) -> Tensor:
-        x = x + self.pe[:, :x.size(1)]
-        return self.dropout(x)
+        seq_len = x.size(1)
+        if seq_len > self.pe.size(1):
+            self.pe = self._build_pe(seq_len, self.d_model, x.device, x.dtype)
+        return self.dropout(x + self.pe[:, :seq_len])
 
 
 class Transfo(BaseModel):
@@ -317,4 +338,3 @@ class Transfo(BaseModel):
         self.set_current_languages(merged_input_lang, merged_output_lang)
         
         return self
-
