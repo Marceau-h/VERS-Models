@@ -16,11 +16,6 @@ except ImportError:
     from vers_models.Language import PAD_ID, Language
     from vers_models.models.BaseModel import BaseModel, InvalidConfigError
 
-from collections.abc import Iterable
-from typing import List, Optional, Union
-from torch.utils.data import DataLoader
-from tqdm import trange
-
 
 class PositionalEncoding(nn.Module):
     """Sinusoidal positional encoding for batch_first tensors [batch, seq_len, d_model]."""
@@ -124,8 +119,13 @@ class Transfo(BaseModel):
 
         self.optimizer = torch.optim.Adam(self.parameters(), lr=self.lr)
         self.criterion = nn.CrossEntropyLoss(ignore_index=PAD_ID)
+
+    def _rebuild_optimizer(self) -> None:
+        self.optimizer = torch.optim.Adam(self.parameters(), lr=self.lr)
+
     def _on_lengths_updated(self) -> None:
         self.pos_encoder.ensure_max_len(max(self.max_input_length, self.max_output_length) + 2)
+
     def make_src_key_padding_mask(self, src: Tensor) -> Tensor:
         mask = src == self.src_pad_idx
         all_pad = mask.all(dim=1)
@@ -133,10 +133,12 @@ class Transfo(BaseModel):
             mask = mask.clone()
             mask[all_pad, 0] = False
         return mask
+
     def make_tgt_mask(self, tgt: Tensor) -> Tensor:
         """Generate boolean causal mask where True blocks attention to future positions."""
         seq_len = tgt.size(1)
         return torch.triu(torch.ones(seq_len, seq_len, device=tgt.device, dtype=torch.bool), diagonal=1)
+
     def partial_forward(self, src: Tensor) -> Tensor:
         self.eval()
         src = self._process_batch_input(src)
@@ -145,6 +147,7 @@ class Transfo(BaseModel):
             embed_src = self.pos_encoder(self.src_tok_embed(src) * self.embed_scale)
             memory = self.transformer.encoder(embed_src, src_key_padding_mask=src_mask)
         return memory
+
     def forward(self, src: Tensor, tgt: Tensor) -> Tensor:
         src_mask = self.make_src_key_padding_mask(src)
         tgt_mask = self.make_src_key_padding_mask(tgt)
@@ -163,16 +166,20 @@ class Transfo(BaseModel):
             tgt_is_causal=True,
         )
         return self.fc_out(out)
+
     def _compute_loss(self, src: Tensor, trg: Tensor) -> Tensor:
         assert self.criterion is not None
         decoder_input = trg[:, :-1]
         target = trg[:, 1:]
         output = self(src, decoder_input)
         return self.criterion(output.reshape(-1, output.shape[-1]), target.reshape(-1))
-    def _predict_single(self, src: Tensor, lang_output: Language) -> Iterable[str]:
+
+    def _predict_single(self, src: Tensor, lang_output: Language) -> list[str]:
         self.eval()
         src = self.to_tensor(src)
-        src = src.unsqueeze(0)
+        if src.dim() == 1:
+            src = src.unsqueeze(0)
+
         with torch.inference_mode():
             src_mask = self.make_src_key_padding_mask(src)
             embed_src = self.pos_encoder(self.src_tok_embed(src) * self.embed_scale)
@@ -187,191 +194,107 @@ class Transfo(BaseModel):
                     embed_tgt,
                     memory,
                     tgt_mask=tgt_mask,
-                    memory_key_padding_mask=src_mask
+                    memory_key_padding_mask=src_mask,
+                    tgt_is_causal=True,
                 )
                 logits = self.fc_out(dec)
-                next_token = logits[0, -1].argmax().item()
+                next_token = int(logits[0, -1].argmax().item())
                 outputs.append(next_token)
                 if next_token == lang_output.EOS_ID:
                     break
 
-            return [lang_output.index2token[idx] for idx in outputs]
-    def _predict_batch(self, src: Union[list, ndarray, Tensor], lang_output: Language) -> List[List[str]]:
-        """Optimized batch prediction processing all sequences simultaneously."""
-        src = self._process_batch_input(src)
-        batch_size = src.size(0)
+        return [lang_output.itoken(idx) for idx in outputs]
+
+    def _predict_batch(
+        self,
+        src: list | ndarray | Tensor,
+        lang_output: Language,
+    ) -> list[list[str]]:
+        self.eval()
+        src_tensor = self._process_batch_input(src)
+        batch_size = src_tensor.size(0)
 
         with torch.inference_mode():
-            src_mask = self.make_src_key_padding_mask(src)
-            embed_src = self.pos_encoder(self.src_tok_embed(src) * self.embed_scale)
+            src_mask = self.make_src_key_padding_mask(src_tensor)
+            embed_src = self.pos_encoder(self.src_tok_embed(src_tensor) * self.embed_scale)
             memory = self.transformer.encoder(embed_src, src_key_padding_mask=src_mask)
 
-            batch_outputs = [[lang_output.SOS_ID] for _ in range(batch_size)]
-
+            tgt_batch = torch.full(
+                (batch_size, self.max_output_length + 1),
+                PAD_ID,
+                dtype=torch.long,
+                device=self.device,
+            )
+            tgt_batch[:, 0] = lang_output.SOS_ID
             active_mask = torch.ones(batch_size, dtype=torch.bool, device=self.device)
+            seq_lens = torch.ones(batch_size, dtype=torch.long, device=self.device)
 
             for step in range(self.max_output_length):
                 if not active_mask.any():
                     break
 
-                max_tgt_len = max(len(seq) for seq in batch_outputs)
-
-                tgt_batch = torch.full(
-                    (batch_size, max_tgt_len),
-                    PAD_ID,
-                    dtype=torch.long,
-                    device=self.device
-                )
-
-                for i, seq in enumerate(batch_outputs):
-                    tgt_batch[i, :len(seq)] = torch.tensor(seq, dtype=torch.long, device=self.device)
-
-                tgt_mask = self.make_tgt_mask(tgt_batch)
-                tgt_key_padding_mask = self.make_src_key_padding_mask(tgt_batch)
-
-                embed_tgt = self.pos_encoder(self.tgt_tok_embed(tgt_batch) * self.embed_scale)
+                current_tgt_batch = tgt_batch[:, : step + 1]
+                tgt_mask = self.make_tgt_mask(current_tgt_batch)
+                embed_tgt = self.pos_encoder(self.tgt_tok_embed(current_tgt_batch) * self.embed_scale)
 
                 decoder_output = self.transformer.decoder(
                     embed_tgt,
                     memory,
                     tgt_mask=tgt_mask,
-                    tgt_key_padding_mask=tgt_key_padding_mask,
-                    memory_key_padding_mask=src_mask
+                    memory_key_padding_mask=src_mask,
+                    tgt_is_causal=True,
                 )
-
                 logits = self.fc_out(decoder_output)
+                next_tokens = logits[:, step, :].argmax(dim=1)
 
-                next_tokens = []
-                for i in range(batch_size):
-                    if active_mask[i]:
-                        last_pos = len(batch_outputs[i]) - 1
-                        next_token = logits[i, last_pos].argmax().item()
-                        next_tokens.append(next_token)
-                        batch_outputs[i].append(next_token)
+                tgt_batch[active_mask, step + 1] = next_tokens[active_mask]
+                seq_lens[active_mask] = step + 2
+                active_mask = active_mask & (next_tokens != lang_output.EOS_ID)
 
-                        if next_token == lang_output.EOS_ID:
-                            active_mask[i] = False
+            gen_rows = tgt_batch.cpu().tolist()
+            lens = seq_lens.cpu().tolist()
+            return [[lang_output.itoken(idx) for idx in row[:length]] for row, length in zip(gen_rows, lens, strict=True)]
 
-            all_results = []
-            for sequence_tokens in batch_outputs:
-                result = [lang_output.index2token[idx] for idx in sequence_tokens]
-                all_results.append(result)
-
-            return all_results
-    def do_train(
-            self,
-            device:torch.device,
-            dataloader:DataLoader,
-            num_epochs:int = 10,
-            eval_every: Optional[int] = None,
-            eval_fn: Optional[callable] = None,
-            eval_args: Optional[dict] = None,
-            from_epoch: int = 0,
-            **kwargs,
-    ):
-        scaler = torch.amp.GradScaler("cuda") if device.type == "cuda" else None
-        self.train()
-
-        losses = []
-        evals = []
-
-        pbar = trange(1 + from_epoch, num_epochs + 1 + from_epoch, desc="Epochs", unit="epoch")
-        for epoch in pbar:
-            epoch_loss = 0
-
-            for src, trg in dataloader:
-                src, trg = src.to(device), trg.to(device)
-
-                self.optimizer.zero_grad(set_to_none=True)
-
-                with torch.amp.autocast(enabled=scaler is not None, device_type="cuda"):
-                    output = self(src, trg)
-                    output_dim = output.shape[-1]
-                    out = output[:, 1:].reshape(-1, output_dim)
-                    target = trg[:, 1:].reshape(-1)
-                    loss = self.criterion(out, target)
-
-                if scaler:
-                    scaler.scale(loss).backward()
-                    scaler.step(self.optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    self.optimizer.step()
-
-                epoch_loss += loss.item()
-
-            losses.append(epoch_loss / len(dataloader))
-            pbar.set_postfix({"loss": losses[-1]})
-
-            if eval_every and eval_fn and eval_args:
-                if epoch % eval_every == 0:
-                    evals.append(eval_fn(self, **eval_args))
-
-        return self, losses, evals
-    def finetune(
-            self,
-            new_input_lang: Language,
-            new_output_lang: Language,
-            preserve_weights: bool = True,
-            init_std: float = 0.1
-    ):
-        """Fine-tune the model for new languages by adjusting layer sizes and preserving weights."""
-        if not preserve_weights:
-            self.input_size = new_input_lang.n_tokens
-            self.output_size = new_output_lang.n_tokens
+    def expand_vocabulary(
+        self,
+        new_input_size: int | None = None,
+        new_output_size: int | None = None,
+        input_mapping: dict[int, int] | None = None,
+        output_mapping: dict[int, int] | None = None,
+        preserve_weights: bool = True,
+        init_std: float = 0.1,
+    ) -> Self:
+        if new_input_size is not None and new_input_size != self.input_size:
+            if not preserve_weights:
+                self.src_tok_embed = nn.Embedding(
+                    new_input_size, self.embed_size, padding_idx=PAD_ID
+                ).to(self.device)
+                self.input_size = new_input_size
+            elif new_input_size > self.input_size:
+                mapping = input_mapping or {i: i for i in range(self.input_size)}
+                self.src_tok_embed = self._resize_embedding_layer(
+                    self.src_tok_embed, new_input_size, mapping, init_std
+                )
+                self.input_size = new_input_size
             self.params["input_size"] = self.input_size
+
+        if new_output_size is not None and new_output_size != self.output_size:
+            if not preserve_weights:
+                self.tgt_tok_embed = nn.Embedding(
+                    new_output_size, self.embed_size, padding_idx=PAD_ID
+                ).to(self.device)
+                self.fc_out = nn.Linear(self.embed_size, new_output_size).to(self.device)
+                self.output_size = new_output_size
+            elif new_output_size > self.output_size:
+                mapping = output_mapping or {i: i for i in range(self.output_size)}
+                self.tgt_tok_embed = self._resize_embedding_layer(
+                    self.tgt_tok_embed, new_output_size, mapping, init_std
+                )
+                self.fc_out = self._resize_linear_layer(
+                    self.fc_out, new_output_size, mapping, init_std
+                )
+                self.output_size = new_output_size
             self.params["output_size"] = self.output_size
-            
-            self.src_tok_embed = nn.Embedding(self.input_size, self.embed_size).to(self.device)
-            self.tgt_tok_embed = nn.Embedding(self.output_size, self.embed_size).to(self.device)
-            self.fc_out = nn.Linear(self.embed_size, self.output_size).to(self.device)
-            return self
-        
-        merged_input_lang = new_input_lang
-        merged_output_lang = new_output_lang
-        
-        if hasattr(self, '_current_input_lang') and self._current_input_lang is not None:
-            merged_input_lang = self._merge_vocabularies(self._current_input_lang, new_input_lang)
-        
-        if hasattr(self, '_current_output_lang') and self._current_output_lang is not None:
-            merged_output_lang = self._merge_vocabularies(self._current_output_lang, new_output_lang)
-        
-        if hasattr(self, '_current_input_lang') and self._current_input_lang is not None:
-            input_mapping = self._create_vocab_mapping(self._current_input_lang, merged_input_lang)
-        else:
-            min_size = min(self.input_size, merged_input_lang.n_tokens)
-            input_mapping = {i: i for i in range(min_size)}
-        
-        if hasattr(self, '_current_output_lang') and self._current_output_lang is not None:
-            output_mapping = self._create_vocab_mapping(self._current_output_lang, merged_output_lang)
-        else:
-            min_size = min(self.output_size, merged_output_lang.n_tokens)
-            output_mapping = {i: i for i in range(min_size)}
-        
-        old_input_size = self.input_size
-        old_output_size = self.output_size
-        new_input_size = merged_input_lang.n_tokens
-        new_output_size = merged_output_lang.n_tokens
-        
-        if new_input_size > old_input_size:
-            self.src_tok_embed = self._resize_embedding_layer(
-                self.src_tok_embed, new_input_size, input_mapping, init_std
-            )
-            self.input_size = new_input_size
-            self.params["input_size"] = self.input_size
-        
-        if new_output_size > old_output_size:
-            self.tgt_tok_embed = self._resize_embedding_layer(
-                self.tgt_tok_embed, new_output_size, output_mapping, init_std
-            )
-            
-            self.fc_out = self._resize_linear_layer(
-                self.fc_out, new_output_size, output_mapping, init_std
-            )
-            self.output_size = new_output_size
-            self.params["output_size"] = self.output_size
-        
-        self.set_current_languages(merged_input_lang, merged_output_lang)
-        
+
+        self._rebuild_optimizer()
         return self
