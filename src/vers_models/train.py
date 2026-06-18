@@ -1,58 +1,69 @@
 # SPDX-FileCopyrightText: 2025-present Marceau <git@marceau-h.fr>
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-import sys
+import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional, Union, Type, Dict, Any
+from typing import Any
 
+import numpy as np
 import torch
-from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 try:
+    from .Language import Language, read_data, read_data_1_lang
     from .models import BaseModel
-    from .Language import read_data, read_data_1_lang
 except ImportError:
+    from vers_models.Language import Language, read_data, read_data_1_lang
     from vers_models.models import BaseModel
-    from vers_models.Language import read_data, read_data_1_lang
 
-BYTES_TO_GB = 1 / (1024 ** 3)
+logger = logging.getLogger(__name__)
+
+BYTES_TO_GB = 1 / (1024**3)
+
+
+import sys
+from torch import nn
+from typing import Dict, Optional, Type, Union
 MAXINT = sys.maxsize
 
-def expand_model_vocabulary(model, new_src_vocab_size, new_trg_vocab_size, device=None):
-    """Expand model embedding layers to accommodate larger vocabularies."""
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    old_src_vocab_size = model.encoder_embedding.num_embeddings
-    old_trg_vocab_size = model.decoder_embedding.num_embeddings
-    embed_dim = model.encoder_embedding.embedding_dim
+def expand_model_vocabulary(
+    model: BaseModel,
+    new_src_vocab_size: int | None = None,
+    new_trg_vocab_size: int | None = None,
+    device: str | torch.device | None = None,
+) -> BaseModel:
+    """Expand model vocabulary layers and rebuild its optimizer."""
+    model.expand_vocabulary(
+        new_input_size=new_src_vocab_size,
+        new_output_size=new_trg_vocab_size,
+    )
+    if device is not None:
+        model = model.to(device)
+    return model
 
-    new_encoder_embed = nn.Embedding(new_src_vocab_size, embed_dim)
-    new_decoder_embed = nn.Embedding(new_trg_vocab_size, embed_dim)
 
-    nn.init.normal_(new_encoder_embed.weight, mean=0, std=0.1)
-    nn.init.normal_(new_decoder_embed.weight, mean=0, std=0.1)
+def _load_training_arrays(
+    lang_dir: str | Path,
+    single_lang: bool,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    Language,
+    Language,
+]:
+    lang_path = Path(lang_dir)
+    if single_lang:
+        X_train, X_dev, X_test, lang_input = read_data_1_lang(lang_path)
+        return X_train, X_dev, X_test, X_train, X_dev, X_test, lang_input, lang_input
+    return read_data(lang_path)
 
-    with torch.no_grad():
-        new_encoder_embed.weight[:old_src_vocab_size] = model.encoder_embedding.weight
-        new_decoder_embed.weight[:old_trg_vocab_size] = model.decoder_embedding.weight
-
-    model.encoder_embedding = new_encoder_embed
-    model.decoder_embedding = new_decoder_embed
-
-    if hasattr(model, 'fc_out') and isinstance(model.fc_out, nn.Linear):
-        old_fc = model.fc_out
-        new_fc = nn.Linear(old_fc.in_features, new_trg_vocab_size)
-
-        with torch.no_grad():
-            new_fc.weight[:old_trg_vocab_size] = old_fc.weight
-            new_fc.bias[:old_trg_vocab_size] = old_fc.bias
-
-        model.fc_out = new_fc
-
-    return model.to(device)
 
 def auto_train(
         model_class: type[BaseModel],
@@ -124,6 +135,7 @@ def auto_train(
     )
 
     return model, lang_input, lang_output, losses, evals, (X_train, X_dev, X_test, y_train, y_dev, y_test)
+
 
 def find_best_batch_size(
     model_class: Type[BaseModel],
