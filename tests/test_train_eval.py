@@ -4,9 +4,10 @@
 from pathlib import Path
 import numpy as np
 import pytest
+import torch
 from vers_models.Language import Language
 from vers_models.models import S2SMultiHeadAttn, S2SNoAttn, Transfo
-from vers_models.train import expand_model_vocabulary
+from vers_models.train import auto_train, expand_model_vocabulary, find_best_batch_size
 
 
 def _setup_workspace(tmp_path: Path) -> tuple[Path, np.ndarray, np.ndarray, Language, Language]:
@@ -21,6 +22,48 @@ def _setup_workspace(tmp_path: Path) -> tuple[Path, np.ndarray, np.ndarray, Lang
     y = np.array([out_lang.indices_from_sentence(p_out) for _, p_out in pairs], dtype=np.int64)
     Language.save_data(X, y, in_lang, out_lang, lang_dir)
     return lang_dir, X, y, in_lang, out_lang
+
+
+def test_find_best_batch_size_and_auto_train(tmp_path: Path) -> None:
+    lang_dir, _, _, _, _ = _setup_workspace(tmp_path)
+    model_args = {
+        "lang_name": "toy",
+        "embed_size": 8,
+        "hidden_size": 8,
+        "num_layers": 1,
+        "lr": 0.01,
+        "teacher_forcing_ratio": 0.5,
+    }
+    _, in_l, out_l, losses, _, splits, resolved_bs = auto_train(
+        model_class=S2SNoAttn,
+        model_args=model_args,
+        num_epochs=2,
+        lang_dir=lang_dir,
+        batch_size=None,
+        min_batch_size=2,
+        max_batch_size=100,
+        work_dir=tmp_path,
+    )
+    assert resolved_bs >= 2
+    assert len(losses) == 2
+    assert len(splits) == 6
+
+    bs_str = find_best_batch_size(
+        S2SNoAttn,
+        {
+            **model_args,
+            "input_size": in_l.n_tokens,
+            "output_size": out_l.n_tokens,
+            "max_input_length": in_l.max_length,
+            "max_output_length": out_l.max_length,
+            "work_dir": tmp_path,
+        },
+        lang_dir,
+        min_batch_size=2,
+        max_batch_size=4,
+        device="cpu",
+    )
+    assert 2 <= bs_str <= 4
 
 
 @pytest.mark.parametrize("model_cls", [S2SNoAttn, S2SMultiHeadAttn, Transfo])
