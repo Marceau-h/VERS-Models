@@ -34,10 +34,6 @@ multi_stars = re.compile(r"\*+")
 VALID_EVAL_FORMATS = {"parquet", "csv", "json", "ndjson"}
 
 
-import numpy
-from typing import List, Optional, Tuple
-
-
 def dont(x: list[list[str]]) -> list[list[str]]:
     return x
 
@@ -204,99 +200,141 @@ def core_eval(
     return res
 
 
-def random_predict(X_test, y_test, lang_input, lang_output, model, batch_size, print_output=True, nb_predictions=10):
-    res = core_eval(X_test, y_test, lang_input, lang_output, model, batch_size, nb_predictions=nb_predictions, do_print=print_output)
+def _strip_special(tokens: list[str], lang: Language) -> list[str]:
+    return [tok for tok in tokens if tok not in lang.special_tokens]
 
-    input_joiner = " " if lang_input.re_sep is not None else "" if lang_input.sep is None else lang_input.sep
+
+def random_predict(
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    lang_input: Language,
+    lang_output: Language,
+    model: BaseModel,
+    batch_size: int | None = 64,
+    print_output: bool = True,
+    nb_predictions: int = 10,
+) -> list[tuple[Any, ...]]:
+    """Sample and print qualitative predictions from X_test."""
+    res = core_eval(
+        X_test,
+        y_test,
+        lang_input,
+        lang_output,
+        model,
+        batch_size=batch_size,
+        nb_predictions=nb_predictions,
+        do_print=print_output,
+    )
 
     if print_output:
         for (
-                input_sentence_lst,
-                target_output_lst,
-                predicted_output_lst,
-                aligned,
-                exact_match,
-                wer,
-                sum_diff,
-                len_diff,
-                mean_diff,
-                same_diff,
-                same_diff_same_len,
+            input_sentence_lst,
+            target_output_lst,
+            predicted_output_lst,
+            aligned,
+            exact_match,
+            wer,
+            sum_diff,
+            len_diff,
+            mean_diff,
+            same_diff,
+            same_diff_same_len,
         ) in res:
-            print(f"""
-Lengths (\\wo EOS) - Input: {len(input_sentence_lst) - 6}, Target: {len(target_output_lst) - 2}, Predicted: {len(predicted_output_lst) - 2}
-
-Input sentence: {input_joiner.join(input_sentence_lst)}
-Target output: {" | ".join(target_output_lst)}
-Predicted output: {" | ".join(predicted_output_lst)}
-
-Alignment:\n{aligned}
-
-Exact match: {exact_match}
-WER: {wer:.2f}
-Sum diff: {sum_diff}
-Len diff: {len_diff}
-Mean diff: {mean_diff}
-Same diff: {same_diff}
-Same diff same len: {same_diff_same_len}
-""")
-        if nb_predictions > 1:
+            inp_clean = _strip_special(input_sentence_lst, lang_input)
+            tgt_clean = _strip_special(target_output_lst, lang_output)
+            pred_clean = _strip_special(predicted_output_lst, lang_output)
+            print(
+                f"\nLengths (content) - Input: {len(inp_clean)}, Target: {len(tgt_clean)}, Predicted: {len(pred_clean)}\n"
+                f"Input sentence: {lang_input.sent_uniter(inp_clean)}\n"
+                f"Target output: {' | '.join(target_output_lst)}\n"
+                f"Predicted output: {' | '.join(predicted_output_lst)}\n"
+                f"Alignment:\n{aligned}\n"
+                f"Exact match: {exact_match}\n"
+                f"WER: {wer:.2f}\n"
+                f"Sum diff: {sum_diff}\n"
+                f"Len diff: {len_diff}\n"
+                f"Mean diff: {mean_diff}\n"
+                f"Same diff: {same_diff}\n"
+                f"Same diff same len: {same_diff_same_len}\n"
+            )
+        if len(res) > 1:
             print(f"Mean exact match ratio: {mean(r[4] for r in res):.3f}")
             print(f"Mean WER: {mean(r[5] for r in res):.3f}")
             if all(r[6] is not None for r in res):
-                assert not any(r[6] is None for r in res)
-
-                print(f"Mean sum diff: {mean(abs(r[6]) for r in res):.3f} (abs)")
-                print(f"Mean len diff: {mean(abs(r[7]) for r in res):.3f} (abs)")
-                print(f"Mean mean diff: {mean(abs(r[8]) for r in res):.3f} (abs)")
+                print(f"Mean sum diff (signed / abs): {mean(r[6] for r in res):.3f} / {mean(abs(r[6]) for r in res):.3f}")
+                print(f"Mean len diff (signed / abs): {mean(r[7] for r in res):.3f} / {mean(abs(r[7]) for r in res):.3f}")
+                print(f"Mean mean diff (signed / abs): {mean(r[8] for r in res):.3f} / {mean(abs(r[8]) for r in res):.3f}")
                 print(f"Same diff ratio: {mean(r[9] for r in res):.3f}")
                 print(f"Same diff same len ratio: {mean(r[10] for r in res):.3f}")
-
 
     return res
 
 
-def evaluate(X_test, y_test, lang_input, lang_output, model, batch_size, do_print=True):
-    num_mode = False
+def evaluate(
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    lang_input: Language,
+    lang_output: Language,
+    model: BaseModel,
+    batch_size: int | None = 64,
+    do_print: bool = True,
+) -> tuple[list[tuple[Any, ...]], float, float, list[dict[str, Any]]]:
+    """Evaluate all samples in X_test and return aggregate metrics and per-sample records."""
+    res = core_eval(
+        X_test,
+        y_test,
+        lang_input,
+        lang_output,
+        model,
+        batch_size=batch_size,
+        nb_predictions=None,
+        do_print=do_print,
+    )
+    if not res:
+        raise ValueError("No evaluation results produced")
 
-    res = core_eval(X_test, y_test, lang_input, lang_output, model, batch_size, nb_predictions=None, do_print=do_print)
+    exact_match = float(mean(r[4] for r in res))
+    wer_score = float(mean(r[5] for r in res))
+    num_mode = all(r[6] is not None for r in res)
 
-    exact_match = mean(r[4] for r in res)
-    wer_score = mean(r[5] for r in res)
-    if all(r[6] is not None for r in res):
-        num_mode = True
-        sum_diff = mean(r[6] for r in res)
-        len_diff = mean(r[7] for r in res)
-        mean_diff = mean(r[8] for r in res)
-        same_diff = mean(r[9] for r in res)
-        same_diff_same_len = mean(r[10] for r in res)
-    else:
-        sum_diff = len_diff = mean_diff = same_diff = same_diff_same_len = None
+    signed_sum_diff: float | None = None
+    signed_len_diff: float | None = None
+    signed_mean_diff: float | None = None
+    abs_sum_diff: float | None = None
+    abs_len_diff: float | None = None
+    abs_mean_diff: float | None = None
+    same_diff: float | None = None
+    same_diff_same_len: float | None = None
 
+    if num_mode:
+        signed_sum_diff = float(mean(r[6] for r in res))
+        signed_len_diff = float(mean(r[7] for r in res))
+        signed_mean_diff = float(mean(r[8] for r in res))
+        abs_sum_diff = float(mean(abs(r[6]) for r in res))
+        abs_len_diff = float(mean(abs(r[7]) for r in res))
+        abs_mean_diff = float(mean(abs(r[8]) for r in res))
+        same_diff = float(mean(r[9] for r in res))
+        same_diff_same_len = float(mean(r[10] for r in res))
 
     if do_print:
-        print(
-            f"Exact match ratio: {exact_match:.3f}\n"
-            f"Mean WER: {wer_score:.3f}"
-        )
+        print(f"Exact match ratio: {exact_match:.3f}\nMean WER: {wer_score:.3f}")
         if num_mode:
             print(
-                f"Mean sum diff: {sum_diff:.3f} (abs)\n"
-                f"Mean len diff: {len_diff:.3f} (abs)\n"
-                f"Mean mean diff: {mean_diff:.3f} (abs)\n"
+                f"Mean sum diff (signed / abs): {signed_sum_diff:.3f} / {abs_sum_diff:.3f}\n"
+                f"Mean len diff (signed / abs): {signed_len_diff:.3f} / {abs_len_diff:.3f}\n"
+                f"Mean mean diff (signed / abs): {signed_mean_diff:.3f} / {abs_mean_diff:.3f}\n"
                 f"Same diff ratio: {same_diff:.3f}\n"
                 f"Same diff same len ratio: {same_diff_same_len:.3f}"
             )
 
-
     res_for_save = [
         {
-            "input": "".join(r[0]),
+            "input": lang_input.sent_uniter(_strip_special(r[0], lang_input)),
             "target": " | ".join(r[1]),
             "predicted": " | ".join(r[2]),
             "alignment": r[3],
-            "target_length": len(r[1]) - 2,
-            "predicted_length": len(r[2]) - 2,
+            "target_length": len(_strip_special(r[1], lang_output)),
+            "predicted_length": len(_strip_special(r[2], lang_output)),
             "exact_match": r[4],
             "wer": r[5],
             "sum_diff": r[6],
@@ -311,54 +349,92 @@ def evaluate(X_test, y_test, lang_input, lang_output, model, batch_size, do_prin
     return res, exact_match, wer_score, res_for_save
 
 
-def do_full_eval(X_test, y_test, lang_input, lang_output, model, batch_size):
-    import polars as pl
+def do_full_eval(
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    lang_input: Language,
+    lang_output: Language,
+    model: BaseModel,
+    batch_size: int | None = 64,
+    formats: Iterable[str] = ("parquet",),
+) -> pl.DataFrame:
+    """Run full evaluation and export results (Parquet by default)."""
+    requested_formats = [fmt.lower().lstrip(".") for fmt in formats]
+    if not requested_formats:
+        raise ValueError("At least one evaluation output format must be specified")
+    unknown_formats = set(requested_formats) - VALID_EVAL_FORMATS
+    if unknown_formats:
+        raise ValueError(f"Unsupported evaluation format(s): {sorted(unknown_formats)}")
 
-    res, accuracy, wer_score, res_for_save = evaluate(X_test, y_test, lang_input, lang_output, model, batch_size)
+    _, _, _, res_for_save = evaluate(X_test, y_test, lang_input, lang_output, model, batch_size=batch_size)
 
-    df = pl.DataFrame(res_for_save, infer_schema_length=10_000_000)
+    schema_overrides = {"alignment": pl.String}
+    df = pl.DataFrame(res_for_save, schema_overrides=schema_overrides, infer_schema_length=10_000_000)
 
-    df = df[[s.name for s in df if not (s.null_count() == df.height)]]
+    numeric_cols = ["sum_diff", "len_diff", "mean_diff", "same_diff", "same_diff_same_len"]
+    if all(df[col].null_count() == df.height for col in numeric_cols if col in df.columns):
+        df = df.drop([col for col in numeric_cols if col in df.columns])
 
-    df.write_csv(model.eval_path.with_suffix(".csv"))
-    df.write_ndjson(model.eval_path.with_suffix(".ndjson"))
-    df.write_parquet(model.eval_path.with_suffix(".parquet"))
-    df.write_json(model.eval_path.with_suffix(".json"))
+    model.eval_dir.mkdir(parents=True, exist_ok=True)
+    for fmt in requested_formats:
+        out_path = model.eval_path.with_suffix(f".{fmt}")
+        if fmt == "parquet":
+            df.write_parquet(out_path)
+        elif fmt == "csv":
+            df.write_csv(out_path)
+        elif fmt == "json":
+            df.write_json(out_path)
+        elif fmt == "ndjson":
+            df.write_ndjson(out_path)
 
     return df
 
 
-def get_partial_output(model, X, y, batch_size, convinience=True):
+def get_partial_output(
+    model: BaseModel,
+    X: np.ndarray,
+    y: np.ndarray,
+    batch_size: int | None = 64,
+    convenience: bool = True,
+) -> Path:
+    """Extract encoder latent representations into a memmapped .npy file."""
+    if len(X) == 0:
+        raise ValueError("Cannot compute partial output on an empty dataset")
+
+    effective_bs = batch_size if batch_size is not None and batch_size > 0 else 64
     model.eval()
 
-    X_tensor = torch.tensor(X, dtype=torch.long, device=model.device)
+    X_tensor = torch.tensor(X, dtype=torch.long)
     dataset = TensorDataset(X_tensor)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+    loader = DataLoader(dataset, batch_size=effective_bs, shuffle=False)
 
     n_samples = len(X)
     start_idx = 0
-    memmap: Optional[np.memmap] = None
+    memmap: np.memmap | None = None
 
-
+    model.latent_path.parent.mkdir(parents=True, exist_ok=True)
     with torch.inference_mode():
-        for batch in tqdm(loader, desc="Computing latent representations", unit="batch"):
-            src = batch[0]
+        for (batch_cpu,) in tqdm(loader, desc="Computing latent representations", unit="batch"):
+            src = batch_cpu.to(model.device)
             encoder_output = model.partial_forward(src)
-            arr = encoder_output.cpu().numpy()
+            arr = encoder_output.detach().cpu().numpy()
             if memmap is None:
-                memmap = open_memmap(str(model.latent_path), mode='w+', dtype=arr.dtype,
-                                     shape=(n_samples, arr.shape[1], arr.shape[2]))
+                memmap = open_memmap(
+                    str(model.latent_path),
+                    mode="w+",
+                    dtype=arr.dtype,
+                    shape=(n_samples, arr.shape[1], arr.shape[2]),
+                )
             end_idx = start_idx + arr.shape[0]
             memmap[start_idx:end_idx] = arr
             start_idx = end_idx
 
+    assert memmap is not None
     memmap.flush()
-    print(memmap.shape, X.shape, y.shape)
-    print(f"Latent representations saved to {model.latent_path}")
+    logger.info("Latent representations (%s) saved to %s", memmap.shape, model.latent_path)
 
-    if convinience:
+    if convenience:
         np.save(model.latent_path.parent / f"{model.latent_path.stem}_X.npy", X)
         np.save(model.latent_path.parent / f"{model.latent_path.stem}_y.npy", y)
-        print(f"Input data and labels saved to {model.latent_path.stem}_X.npy and {model.latent_path.stem}_y.npy for convinience.")
 
     return model.latent_path
