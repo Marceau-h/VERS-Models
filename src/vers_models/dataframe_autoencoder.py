@@ -1,24 +1,29 @@
 # SPDX-FileCopyrightText: 2025-present Marceau <git@marceau-h.fr>
+#
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import argparse
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Union, List
+from typing import Any
 
 import numpy as np
 import polars as pl
 import torch
-from torch import nn, Tensor
-from torch.utils.data import DataLoader, TensorDataset, Dataset, Subset
-from tqdm.auto import trange
-import plotly.express as px
-from sklearn.decomposition import PCA
 from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from torch import Tensor, nn
+from torch.utils.data import DataLoader, Dataset, Subset, TensorDataset
+from tqdm.auto import trange
 
-torch.backends.cudnn.allow_tf32 = True
-torch.backends.cuda.matmul.allow_tf32 = True
 SEED = 42
+
+import plotly.express as px
+from typing import List, Union
 
 
 class DFVAE(nn.Module):
+    """Sequence-to-latent variational autoencoder over encoder latent sequences."""
+
     def __init__(self, input_dim: int, hidden_dim: int, latent_dim: int, num_layers: int = 1):
         super().__init__()
         self.input_dim = input_dim
@@ -27,12 +32,9 @@ class DFVAE(nn.Module):
         self.num_layers = num_layers
 
         self.encoder = nn.LSTM(input_dim, hidden_dim, num_layers=num_layers, batch_first=True)
-
         self.fc_mu = nn.Linear(hidden_dim, latent_dim)
         self.fc_logvar = nn.Linear(hidden_dim, latent_dim)
-
         self.fc_z_to_hidden = nn.Linear(latent_dim, hidden_dim * num_layers)
-
         self.decoder = nn.LSTM(input_dim, hidden_dim, num_layers=num_layers, batch_first=True)
         self.out = nn.Linear(hidden_dim, input_dim)
 
@@ -43,41 +45,48 @@ class DFVAE(nn.Module):
 
     def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         _, (h, _) = self.encoder(x)
-
         h_final = h[-1]
 
         mu = self.fc_mu(h_final)
         logvar = self.fc_logvar(h_final)
-        z = self.reparameterize(mu, logvar)
+        z = self.reparameterize(mu, logvar) if self.training else mu
 
         batch, seq_len, _ = x.size()
         dec_hidden = self.fc_z_to_hidden(z).view(self.num_layers, batch, self.hidden_dim)
         dec_cell = torch.zeros_like(dec_hidden)
 
-        dec_input = torch.zeros(batch, seq_len, self.input_dim, device=x.device)
+        dec_input = torch.zeros(batch, seq_len, self.input_dim, device=x.device, dtype=x.dtype)
         dec_out, _ = self.decoder(dec_input, (dec_hidden, dec_cell))
         recon = self.out(dec_out)
         return recon, mu, logvar
 
     def encode(self, x: Tensor) -> Tensor:
         _, (h, _) = self.encoder(x)
-        h_final = h[-1]
-        mu = self.fc_mu(h_final)
-        return mu
+        return self.fc_mu(h[-1])
 
 
 class NpyMemmapDataset(Dataset):
-    def __init__(self, paths: list[Union[str, Path]]):
-        self.maps = [np.load(str(p), mmap_mode='r') for p in paths]
+    """Dataset backed by one or more memory-mapped .npy files."""
+
+    def __init__(self, paths: Sequence[str | Path]):
+        if not paths:
+            raise ValueError("paths must be a non-empty list of .npy file paths")
+        self.maps = [np.load(str(p), mmap_mode="r") for p in paths]
         lengths = [m.shape[0] for m in self.maps]
         self.cum_lens = np.cumsum(lengths)
         self.total_len = int(self.cum_lens[-1])
+        if self.total_len == 0:
+            raise ValueError("NpyMemmapDataset cannot be empty")
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.total_len
 
-    def __getitem__(self, idx: int):
-        file_idx = np.searchsorted(self.cum_lens, idx, side='right')
+    def __getitem__(self, idx: int) -> tuple[Tensor, Tensor]:
+        if idx < 0:
+            idx += self.total_len
+        if idx < 0 or idx >= self.total_len:
+            raise IndexError(f"Index {idx} out of bounds for dataset of size {self.total_len}")
+        file_idx = int(np.searchsorted(self.cum_lens, idx, side="right"))
         prev = int(self.cum_lens[file_idx - 1]) if file_idx > 0 else 0
         local_idx = idx - prev
         arr = self.maps[file_idx][local_idx]
