@@ -17,8 +17,15 @@ from tqdm.auto import trange
 
 SEED = 42
 
-import plotly.express as px
-from typing import List, Union
+
+def _import_plotly_express() -> Any:
+    try:
+        import plotly.express as px
+    except ImportError as e:
+        raise ImportError(
+            "Visualization requires optional dependencies. Install with `pip install vers-models[viz]`."
+        ) from e
+    return px
 
 
 class DFVAE(nn.Module):
@@ -95,115 +102,130 @@ class NpyMemmapDataset(Dataset):
 
 
 class DFVAEPipeline:
+    """Training, encoding, evaluation, and optional visualization pipeline for DFVAE."""
+
     def __init__(
-            self,
-            hidden_dim: int,
-            latent_dim: int,
-            num_layers: int = 1,
-            lr: float = 1e-3,
-            device: torch.device = None,
+        self,
+        hidden_dim: int,
+        latent_dim: int,
+        num_layers: int = 1,
+        lr: float = 1e-3,
+        device: str | torch.device | None = None,
     ):
-        self.device = device or (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+        self.device = (
+            torch.device(device)
+            if device is not None
+            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        )
         self.hidden_dim = hidden_dim
         self.latent_dim = latent_dim
         self.num_layers = num_layers
         self.lr = lr
-        self.model = None
+        self.model: DFVAE | None = None
         self.criterion = nn.MSELoss()
-        self.optimizer = None
+        self.optimizer: torch.optim.Optimizer | None = None
 
-    def visualize(
-            self,
-            codes: np.ndarray,
-            orig_idx: Union[np.ndarray, List[int]] = None,
-            labels: Union[np.ndarray, List] = None,
-            method: str = 'pca',
-            save_path: Union[str, Path] = None,
-            n_clusters: int = None,
-            y_dataset: Union[Dataset, str, Path, None] = None,
-    ) -> None:
-        if codes.ndim != 2:
-            raise ValueError("codes must be a 2D array of shape (n_samples, latent_dim)")
-        if n_clusters:
-            kmeans = KMeans(n_clusters=n_clusters, random_state=0)
-            labels = kmeans.fit_predict(codes)
-
-        indices = np.array(orig_idx) if orig_idx is not None else np.arange(codes.shape[0])
-
-        if codes.shape[1] > 2:
-            if method.lower() == 'pca':
-                reducer = PCA(n_components=2)
-            else:
-                raise ValueError(f"Unsupported method '{method}'. Only 'pca' is supported.")
-            embedded = reducer.fit_transform(codes)
-        else:
-            embedded = codes
-
-        df = pl.DataFrame({'index': indices, 'dim1': embedded[:, 0], 'dim2': embedded[:, 1]})
-        if y_dataset is not None:
-            df = df.with_columns(
-                y=pl.Series(y_dataset)
-            )
-
-        if labels is not None:
-            df = df.with_columns(
-                label=pl.Series(labels, dtype=pl.Int32)
-            )
-
-        fig = px.scatter(
-            df,
-            x='dim1',
-            y='dim2',
-            color='label' if 'label' in df.columns else None,
-            hover_data=['index', 'dim1', 'dim2', 'label'] if 'label' in df.columns else ['index', 'dim1', 'dim2'],
-            title='Latent Code Distribution',
-            labels={'dim1': 'Latent Dimension 1', 'dim2': 'Latent Dimension 2',
-                    'label': 'Cluster Label' if 'label' in df.columns else None}
-        )
-
-        if save_path is not None:
-            fig.write_html(save_path.with_suffix('.html'))
-            fig.write_image(save_path.with_suffix('.png'))
-        fig.show()
-
-    def fit(self,
-            latent_data: Union[
-                Dataset, str, Path, List[Union[str, Path, np.ndarray, torch.Tensor]], np.ndarray, torch.Tensor],
-            epochs: int = 10,
-            batch_size: int = 32,
-            ):
+    def _to_dataset(
+        self,
+        latent_data: Dataset | str | Path | list[str | Path | np.ndarray | Tensor] | np.ndarray | Tensor,
+    ) -> Dataset:
         if isinstance(latent_data, Dataset):
-            dataset = latent_data
-        elif isinstance(latent_data, (str, Path)):
-            dataset = NpyMemmapDataset([latent_data])
-        elif isinstance(latent_data, list) and all(isinstance(d, (str, Path)) for d in latent_data):
-            dataset = NpyMemmapDataset(latent_data)
-        elif isinstance(latent_data, (np.ndarray, torch.Tensor)):
-            arr = latent_data.cpu().numpy() if isinstance(latent_data, torch.Tensor) else latent_data
+            return latent_data
+        if isinstance(latent_data, (str, Path)):
+            return NpyMemmapDataset([latent_data])
+        if isinstance(latent_data, list) and latent_data and all(isinstance(d, (str, Path)) for d in latent_data):
+            return NpyMemmapDataset(latent_data)  # type: ignore[arg-type]
+        if isinstance(latent_data, (np.ndarray, Tensor)):
+            arr = latent_data.detach().cpu().numpy() if isinstance(latent_data, Tensor) else latent_data
             X = torch.tensor(arr, dtype=torch.float32)
-            dataset = TensorDataset(X, X)
-        elif isinstance(latent_data, list):
+            return TensorDataset(X, X)
+        if isinstance(latent_data, list) and latent_data:
             arrs = []
             for d in latent_data:
                 if isinstance(d, (str, Path)):
                     arrs.append(np.load(str(d)))
-                elif isinstance(d, torch.Tensor):
-                    arrs.append(d.cpu().numpy())
+                elif isinstance(d, Tensor):
+                    arrs.append(d.detach().cpu().numpy())
                 else:
                     arrs.append(d)
             arr = np.concatenate(arrs, axis=0)
             X = torch.tensor(arr, dtype=torch.float32)
-            dataset = TensorDataset(X, X)
-        else:
-            raise TypeError("Unsupported data type for fit")
+            return TensorDataset(X, X)
+        raise TypeError("Unsupported or empty data type for DFVAEPipeline")
 
-        origin = dataset
-        if isinstance(origin, Subset):
-            origin = origin.dataset
+    def visualize(
+        self,
+        codes: np.ndarray,
+        orig_idx: np.ndarray | list[int] | None = None,
+        labels: np.ndarray | list[Any] | None = None,
+        method: str = "pca",
+        save_path: str | Path | None = None,
+        n_clusters: int | None = None,
+        y_dataset: np.ndarray | list[Any] | None = None,
+        show: bool = False,
+    ) -> Any:
+        """Project latent codes to 2D with PCA and plot via Plotly Express."""
+        if codes.ndim != 2:
+            raise ValueError("codes must be a 2D array of shape (n_samples, latent_dim)")
+        if codes.shape[1] < 1:
+            raise ValueError("codes must have latent_dim >= 1")
+
+        px = _import_plotly_express()
+
+        if n_clusters:
+            kmeans = KMeans(n_clusters=n_clusters, random_state=0)
+            labels = kmeans.fit_predict(codes)
+
+        indices = np.asarray(orig_idx) if orig_idx is not None else np.arange(codes.shape[0])
+
+        if codes.shape[1] == 1:
+            embedded = np.column_stack([codes[:, 0], np.zeros(codes.shape[0], dtype=codes.dtype)])
+        elif codes.shape[1] == 2:
+            embedded = codes
+        elif method.lower() == "pca":
+            embedded = PCA(n_components=2).fit_transform(codes)
+        else:
+            raise ValueError(f"Unsupported method '{method}'. Only 'pca' is supported.")
+
+        df = pl.DataFrame({"index": indices, "dim1": embedded[:, 0], "dim2": embedded[:, 1]})
+        if y_dataset is not None:
+            y_list = y_dataset.tolist() if isinstance(y_dataset, np.ndarray) else list(y_dataset)
+            df = df.with_columns(pl.Series("y", y_list))
+        if labels is not None:
+            df = df.with_columns(pl.Series("label", labels, dtype=pl.Int32))
+
+        hover_cols = ["index", "dim1", "dim2", "label"] if "label" in df.columns else ["index", "dim1", "dim2"]
+        fig = px.scatter(
+            df,
+            x="dim1",
+            y="dim2",
+            color="label" if "label" in df.columns else None,
+            hover_data=hover_cols,
+            title="Latent Code Distribution",
+            labels={"dim1": "Latent Dimension 1", "dim2": "Latent Dimension 2", "label": "Cluster Label"},
+        )
+
+        if save_path is not None:
+            out_path = Path(save_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            fig.write_html(str(out_path.with_suffix(".html")))
+            fig.write_image(str(out_path.with_suffix(".png")))
+        if show:
+            fig.show()
+        return fig
+
+    def fit(
+        self,
+        latent_data: Dataset | str | Path | list[str | Path | np.ndarray | Tensor] | np.ndarray | Tensor,
+        epochs: int = 10,
+        batch_size: int = 32,
+    ) -> "DFVAEPipeline":
+        dataset = self._to_dataset(latent_data)
+        origin = dataset.dataset if isinstance(dataset, Subset) else dataset
         if isinstance(origin, NpyMemmapDataset):
-            input_dim = origin.maps[0].shape[-1]
+            input_dim = int(origin.maps[0].shape[-1])
         elif isinstance(origin, TensorDataset):
-            input_dim = origin.tensors[0].shape[-1]
+            input_dim = int(origin.tensors[0].shape[-1])
         else:
             raise TypeError(f"Unsupported dataset type {type(origin)} for inferring input_dim")
 
@@ -211,137 +233,117 @@ class DFVAEPipeline:
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
         self.model.train()
-        print(f"Starting training: {epochs} epochs, batch_size={batch_size}, device={self.device}")
+
         pbar = trange(1, epochs + 1, desc="Epochs", unit="epoch")
         for _ in pbar:
             epoch_loss = 0.0
             for xb, _ in loader:
                 xb = xb.to(self.device)
-                self.optimizer.zero_grad()
+                self.optimizer.zero_grad(set_to_none=True)
                 recon, mu, logvar = self.model(xb)
                 mse = self.criterion(recon, xb)
-
                 kld = -0.5 * torch.mean(1 + logvar - mu.pow(2) - logvar.exp())
                 loss = mse + kld
                 loss.backward()
                 self.optimizer.step()
-                epoch_loss += loss.item()
+                epoch_loss += float(loss.item())
+            pbar.set_postfix(loss=epoch_loss / max(1, len(loader)))
 
-            avg_loss = epoch_loss / len(loader)
-            pbar.set_postfix(loss=avg_loss)
-
-        print("Training complete.")
         return self
 
     def transform(
-            self,
-            latent_data: Union[Dataset, str, Path, np.ndarray, torch.Tensor],
-            output_npy: Union[str, Path, None] = None,
-            batch_size: int = 32,
+        self,
+        latent_data: Dataset | str | Path | np.ndarray | Tensor,
+        output_npy: str | Path | None = None,
+        batch_size: int = 32,
     ) -> np.ndarray:
         if self.model is None:
             raise RuntimeError("Model not initialized. Call fit first.")
 
-        if isinstance(latent_data, Dataset):
-            loader = DataLoader(latent_data, batch_size=batch_size)
-            codes_list = []
-            self.model.eval()
-            with torch.inference_mode():
-                for xb, _ in loader:
-                    xb = xb.to(self.device)
-                    codes = self.model.encode(xb)
-                    codes_list.append(codes.cpu().numpy())
-            codes_np = np.concatenate(codes_list, axis=0)
-            if output_npy:
-                np.save(str(output_npy), codes_np)
-            return codes_np
-
-        if isinstance(latent_data, (str, Path)):
-            arr = np.load(str(latent_data))
-        elif isinstance(latent_data, torch.Tensor):
-            arr = latent_data.cpu().numpy()
-        else:
-            arr = latent_data
-        X = torch.tensor(arr, dtype=torch.float32, device=self.device)
-
+        dataset = self._to_dataset(latent_data)
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+        codes_list = []
         self.model.eval()
-
-        with torch.inference_mode():
-            codes = self.model.encode(X)
-        codes_np = codes.cpu().numpy()
-        if output_npy:
-            np.save(str(output_npy), codes_np)
-        return codes_np
-
-    def evaluate(self, latent_data: Union[Dataset, str, Path, np.ndarray, torch.Tensor], batch_size: int = 32) -> float:
-        if isinstance(latent_data, Dataset):
-            loader = DataLoader(latent_data, batch_size=batch_size)
-        else:
-            if isinstance(latent_data, (str, Path)):
-                arr = np.load(str(latent_data))
-            elif isinstance(latent_data, torch.Tensor):
-                arr = latent_data.cpu().numpy()
-            else:
-                arr = latent_data
-
-            X = torch.tensor(arr, dtype=torch.float32, device=self.device)
-            loader = DataLoader(TensorDataset(X, X), batch_size=batch_size)
-
-        self.model.eval()
-
-        total, count = 0.0, 0
         with torch.inference_mode():
             for xb, _ in loader:
                 xb = xb.to(self.device)
-                recon, mu, logvar = self.model(xb)
+                codes = self.model.encode(xb)
+                codes_list.append(codes.detach().cpu().numpy())
+
+        codes_np = np.concatenate(codes_list, axis=0)
+        if output_npy is not None:
+            out_path = Path(output_npy)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            np.save(str(out_path), codes_np)
+        return codes_np
+
+    def evaluate(
+        self,
+        latent_data: Dataset | str | Path | np.ndarray | Tensor,
+        batch_size: int = 32,
+    ) -> float:
+        if self.model is None:
+            raise RuntimeError("Model not initialized. Call fit first.")
+
+        dataset = self._to_dataset(latent_data)
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+        self.model.eval()
+
+        total = 0.0
+        count = 0
+        with torch.inference_mode():
+            for xb, _ in loader:
+                xb = xb.to(self.device)
+                recon, _, _ = self.model(xb)
                 loss = self.criterion(recon, xb)
-                total += loss.item() * xb.size(0)
+                total += float(loss.item()) * xb.size(0)
                 count += xb.size(0)
-        return total / count
+        return total / max(1, count)
 
 
 def main(
-        paths: List[Path],
-        y_paths: List[Path] = None,
-        test_size: float = 0.2,
-        shuffle: bool = True,
-        model_path: Path = Path('dfvae_model.pth'),
-        train_codes_path: Path = Path('train_codes.npy'),
-        test_codes_path: Path = Path('test_codes.npy'),
-        permutation_path: Path = Path('permutation.npy'),
-        epochs: int = 10,
-        batch_size: int = 32,
-        hidden_dim: int = 128,
-        latent_dim: int = 32,
-        num_layers: int = 1,
-        lr: float = 1e-3,
-):
+    paths: list[Path],
+    y_paths: list[Path] | None = None,
+    test_size: float = 0.2,
+    shuffle: bool = True,
+    model_path: Path = Path("dfvae_model.pth"),
+    train_codes_path: Path = Path("train_codes.npy"),
+    test_codes_path: Path = Path("test_codes.npy"),
+    permutation_path: Path = Path("permutation.npy"),
+    epochs: int = 10,
+    batch_size: int = 32,
+    hidden_dim: int = 128,
+    latent_dim: int = 32,
+    num_layers: int = 1,
+    lr: float = 1e-3,
+    visualize: bool = False,
+    show: bool = False,
+) -> float:
+    """Train and evaluate a DFVAE pipeline over memmapped latent arrays."""
     dataset = NpyMemmapDataset(paths)
     n = len(dataset)
     indices = np.arange(n)
 
     if shuffle:
-        np.random.seed(SEED)
-        np.random.shuffle(indices)
+        rng = np.random.default_rng(SEED)
+        rng.shuffle(indices)
 
+    labels_array: np.ndarray | None = None
     if y_paths is not None:
         y_dataset = NpyMemmapDataset(y_paths)
         if len(y_dataset) != n:
             raise ValueError("Length of y_paths dataset does not match the length of paths dataset.")
         labels_array = np.concatenate(y_dataset.maps, axis=0)
-    else:
-        y_dataset = None
-        labels_array = None
 
     split = int(n * (1 - test_size))
     train_idx, test_idx = indices[:split], indices[split:]
-    train_ds = Subset(dataset, train_idx)
-    test_ds = Subset(dataset, test_idx)
+    train_ds = Subset(dataset, train_idx.tolist())
+    test_ds = Subset(dataset, test_idx.tolist())
     np.save(str(permutation_path), indices)
 
     pipeline = DFVAEPipeline(hidden_dim=hidden_dim, latent_dim=latent_dim, num_layers=num_layers, lr=lr)
     pipeline.fit(train_ds, epochs=epochs, batch_size=batch_size)
-
+    assert pipeline.model is not None
     torch.save(pipeline.model.state_dict(), str(model_path))
 
     mse = pipeline.evaluate(test_ds, batch_size=batch_size)
@@ -349,75 +351,50 @@ def main(
 
     train_codes = pipeline.transform(train_ds, None, batch_size=batch_size)
     test_codes = pipeline.transform(test_ds, None, batch_size=batch_size)
-
     np.save(str(train_codes_path), train_codes)
     np.save(str(test_codes_path), test_codes)
 
-    pipeline.visualize(train_codes, orig_idx=train_idx, save_path=train_codes_path, n_clusters=8,
-                       y_dataset=labels_array[train_idx] if labels_array is not None else None)
-    pipeline.visualize(test_codes, orig_idx=test_idx, save_path=test_codes_path, n_clusters=8,
-                       y_dataset=labels_array[test_idx] if labels_array is not None else None)
+    if visualize:
+        pipeline.visualize(
+            train_codes,
+            orig_idx=train_idx,
+            save_path=train_codes_path,
+            n_clusters=8,
+            y_dataset=labels_array[train_idx] if labels_array is not None else None,
+            show=show,
+        )
+        pipeline.visualize(
+            test_codes,
+            orig_idx=test_idx,
+            save_path=test_codes_path,
+            n_clusters=8,
+            y_dataset=labels_array[test_idx] if labels_array is not None else None,
+            show=show,
+        )
+    return mse
 
 
-if __name__ == '__main__':
-    paths = [
-        Path('../../evals/S2SNoAttn_2025-06-10_13-54-51_latents.npy'),
-    ]
-    y_paths = [
-        Path('../../evals/S2SNoAttn_2025-06-10_13-54-51_latents_y.npy'),
-    ]
-
-    test_size: float = 0.2
-    shuffle: bool = True
-    model_path: Path = Path('dfvae_model2.pth')
-    train_codes_path: Path = Path('train_codes2.npy')
-    test_codes_path: Path = Path('test_codes2.npy')
-    permutation_path: Path = Path('permutation2.npy')
-    epochs: int = 1
-    batch_size: int = 700
-
-    hidden_dim: int = 128
-    latent_dim: int = 16
-    num_layers: int = 1
-    lr: float = 1e-3
-
-    main(
-        paths=paths,
-        y_paths=y_paths,
-        test_size=test_size,
-        shuffle=shuffle,
-        model_path=model_path,
-        train_codes_path=train_codes_path,
-        test_codes_path=test_codes_path,
-        permutation_path=permutation_path,
-        epochs=epochs,
-        batch_size=batch_size,
-        hidden_dim=hidden_dim,
-        latent_dim=latent_dim,
-        num_layers=num_layers,
-        lr=lr,
-    )
-
-    exit(0)
-
-    import argparse
-
-    parser = argparse.ArgumentParser(description='Train and eval DFVAE on latent data')
-    parser.add_argument('paths', nargs='+', type=Path, help='Paths to latent .npy files')
-    parser.add_argument('--test-size', type=float, default=0.2)
-    parser.add_argument('--model-path', type=Path, default=Path('dfvae_model.pth'))
-    parser.add_argument('--train-codes', type=Path, default=Path('train_codes.npy'))
-    parser.add_argument('--test-codes', type=Path, default=Path('test_codes.npy'))
-    parser.add_argument('--permutation', type=Path, default=Path('permutation.npy'))
-    parser.add_argument('--epochs', type=int, default=10)
-    parser.add_argument('--batch-size', type=int, default=32)
-    parser.add_argument('--hidden-dim', type=int, default=128)
-    parser.add_argument('--latent-dim', type=int, default=32)
-    parser.add_argument('--num-layers', type=int, default=1)
-    parser.add_argument('--lr', type=float, default=1e-3)
+def cli() -> None:
+    parser = argparse.ArgumentParser(description="Train and evaluate DFVAE on latent .npy files")
+    parser.add_argument("paths", nargs="+", type=Path, help="Paths to latent .npy files")
+    parser.add_argument("--y-paths", nargs="+", type=Path, default=None, help="Optional label .npy files")
+    parser.add_argument("--test-size", type=float, default=0.2)
+    parser.add_argument("--model-path", type=Path, default=Path("dfvae_model.pth"))
+    parser.add_argument("--train-codes", type=Path, default=Path("train_codes.npy"))
+    parser.add_argument("--test-codes", type=Path, default=Path("test_codes.npy"))
+    parser.add_argument("--permutation", type=Path, default=Path("permutation.npy"))
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument("--latent-dim", type=int, default=32)
+    parser.add_argument("--num-layers", type=int, default=1)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--visualize", action="store_true")
+    parser.add_argument("--show", action="store_true")
     args = parser.parse_args()
     main(
         paths=args.paths,
+        y_paths=args.y_paths,
         test_size=args.test_size,
         shuffle=True,
         model_path=args.model_path,
@@ -430,4 +407,10 @@ if __name__ == '__main__':
         latent_dim=args.latent_dim,
         num_layers=args.num_layers,
         lr=args.lr,
+        visualize=args.visualize,
+        show=args.show,
     )
+
+
+if __name__ == "__main__":
+    cli()

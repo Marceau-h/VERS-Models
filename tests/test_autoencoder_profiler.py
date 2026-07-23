@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: 2025-present Marceau <git@marceau-h.fr>
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import builtins
 from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
-from vers_models.dataframe_autoencoder import DFVAE, NpyMemmapDataset
+
+from vers_models.dataframe_autoencoder import DFVAE, DFVAEPipeline, NpyMemmapDataset
 from vers_models.profiler import profiler_wrapper
 
 
@@ -39,6 +42,33 @@ def test_npy_memmap_dataset_negative_indexing(tmp_path: Path) -> None:
         _ = ds[10]
     with pytest.raises(ValueError):
         NpyMemmapDataset([])
+
+
+def test_dfvae_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = np.random.default_rng(0).normal(size=(16, 4, 6)).astype(np.float32)
+    pipe = DFVAEPipeline(hidden_dim=8, latent_dim=3, device="cpu")
+    with pytest.raises(RuntimeError):
+        pipe.evaluate(data)
+
+    pipe.fit(data, epochs=1, batch_size=4)
+    out_codes = tmp_path / "codes.npy"
+    codes = pipe.transform(data, output_npy=out_codes, batch_size=4)
+    assert codes.shape == (16, 3)
+    assert out_codes.exists()
+
+    mse = pipe.evaluate(data, batch_size=4)
+    assert isinstance(mse, float) and mse >= 0.0
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name.startswith("plotly"):
+            raise ImportError("No module named 'plotly'")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(ImportError, match="vers-models\\[viz\\]"):
+        pipe.visualize(codes)
 
 
 def test_profiler_wrapper_writes_to_logs_dir(tmp_path: Path) -> None:
