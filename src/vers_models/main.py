@@ -1,80 +1,120 @@
 # SPDX-FileCopyrightText: 2025-present Marceau <git@marceau-h.fr>
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-import json
+import logging
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Iterable, Union
+from typing import Any
 
 import numpy as np
-import torch
 import polars as pl
+import torch
 from polars import DataFrame
 
 try:
+    from .eval import do_full_eval, get_partial_output, random_predict
     from .Language import Language, read_data, read_data_1_lang
-    from .eval import random_predict, do_full_eval, get_partial_output
-    from .models import models, BaseModel
-    from .train import auto_train
+    from .models import BaseModel, models
     from .profiler import profiler_wrapper
+    from .train import auto_train
 except ImportError:
+    from vers_models.eval import do_full_eval, get_partial_output, random_predict
     from vers_models.Language import Language, read_data, read_data_1_lang
-    from vers_models.eval import random_predict, do_full_eval, get_partial_output
-    from vers_models.models import models, BaseModel
-    from vers_models.train import auto_train
+    from vers_models.models import BaseModel, models
     from vers_models.profiler import profiler_wrapper
+    from vers_models.train import auto_train
+
+logger = logging.getLogger(__name__)
 
 
-def predict_one_or_many(
-        sentence: Union[str, List[str]],
-        lang_input_obj:Language,
-        lang_output_obj:Language,
-        model:BaseModel,
-        remove_special_tokens: bool = True,
-) -> Union[str, List[str]]:
-    if isinstance(sentence, str):
-        return predict_one(sentence, lang_input_obj, lang_output_obj, model, remove_special_tokens=remove_special_tokens)
-    elif isinstance(sentence, list):
-        assert all(isinstance(s, str) for s in sentence), "All elements in the list must be strings"
-        return [
-            predict_one(s, lang_input_obj, lang_output_obj, model, remove_special_tokens=remove_special_tokens)
-            for s in sentence
-        ]
-    else:
-        raise ValueError("Input must be a string or a list of strings")
+import json
+from typing import Dict, List, Optional, Union
+
+
+def _decode_tokens(
+    pred_tokens: Iterable[str],
+    lang_output_obj: Language,
+    remove_special_tokens: bool,
+) -> str:
+    tokens = list(pred_tokens)
+    if remove_special_tokens:
+        tokens = [t for t in tokens if t not in lang_output_obj.special_tokens]
+    return lang_output_obj.sent_uniter(tokens)
 
 
 def predict_one(
-        sentence: str,
-        lang_input_obj:Language,
-        lang_output_obj:Language,
-        model:BaseModel,
-        remove_special_tokens: bool = True,
-) -> Optional[str]:
+    sentence: str,
+    lang_input_obj: Language,
+    lang_output_obj: Language,
+    model: BaseModel,
+    remove_special_tokens: bool = True,
+) -> str | None:
     try:
-        token_ids = (
-                [lang_input_obj.SOS_ID]
-                + [
-                    lang_input_obj.tindex(token)
-                    for token in lang_input_obj.sent_iter(sentence)
-                ]
-                + [lang_input_obj.EOS_ID]
-        )
+        token_ids = lang_input_obj.encode_sentence(sentence)
     except Exception as e:
-        print(f"Error processing sentence: {e}")
+        logger.warning("Error processing sentence: %s", e)
         return None
 
-    pred_tokens = model.predict(token_ids, lang_output=lang_output_obj)
-    if not isinstance(pred_tokens, list):
-        pred_tokens = list(pred_tokens)
-    sep = lang_output_obj.sep if lang_output_obj.sep else " | "
-    if remove_special_tokens:
-        pred_tokens = [
-            t for t in pred_tokens
-            if t not in lang_output_obj.special_tokens
-        ]
-    if isinstance(sep, Iterable):
-        sep = sep[0]  # type: ignore
-    return sep.join(pred_tokens)
+    pred_tokens = model.predict(token_ids, lang_output=lang_output_obj, batch_mode=False)
+    return _decode_tokens(pred_tokens, lang_output_obj, remove_special_tokens)  # type: ignore[arg-type]
+
+
+def predict_batch_sentences(
+    sentences: list[str],
+    lang_input_obj: Language,
+    lang_output_obj: Language,
+    model: BaseModel,
+    batch_size: int = 64,
+    remove_special_tokens: bool = True,
+) -> list[str]:
+    """Encode and predict a list of sentences in padded batches."""
+    if not sentences:
+        return []
+
+    effective_bs = max(1, batch_size)
+    results: list[str] = []
+    for start in range(0, len(sentences), effective_bs):
+        chunk = sentences[start : start + effective_bs]
+        encoded = [lang_input_obj.encode_sentence(s) for s in chunk]
+        max_len = max(len(seq) for seq in encoded)
+        padded = [seq + [lang_input_obj.PAD_ID] * (max_len - len(seq)) for seq in encoded]
+        batch_tensor = torch.tensor(padded, dtype=torch.long, device=model.device)
+        batch_preds = model.predict(batch_tensor, lang_output=lang_output_obj, batch_mode=True)
+        for pred_tokens in batch_preds:
+            results.append(_decode_tokens(pred_tokens, lang_output_obj, remove_special_tokens))  # type: ignore[arg-type]
+    return results
+
+
+def predict_one_or_many(
+    sentence: str | list[str] | None,
+    lang_input_obj: Language,
+    lang_output_obj: Language,
+    model: BaseModel,
+    remove_special_tokens: bool = True,
+    batch_size: int = 64,
+) -> str | list[str] | None:
+    if sentence is None:
+        return None
+    if isinstance(sentence, str):
+        return predict_one(
+            sentence,
+            lang_input_obj,
+            lang_output_obj,
+            model,
+            remove_special_tokens=remove_special_tokens,
+        )
+    if isinstance(sentence, list):
+        if not all(isinstance(s, str) for s in sentence):
+            raise ValueError("All elements in the list must be strings")
+        return predict_batch_sentences(
+            sentence,
+            lang_input_obj,
+            lang_output_obj,
+            model,
+            batch_size=batch_size,
+            remove_special_tokens=remove_special_tokens,
+        )
+    raise ValueError("Input must be a string, a list of strings, or None")
 
 
 def main(
