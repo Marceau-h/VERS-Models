@@ -4,11 +4,12 @@
 import json
 import select
 import sys
-from argparse import ArgumentParser
+from argparse import ArgumentParser, BooleanOptionalAction
+from collections.abc import Iterable
 from enum import Enum
 from pathlib import Path
 from time import perf_counter_ns as ns
-from typing import Optional, List, Any, Iterable, Tuple, Union
+from typing import Any
 
 import polars as pl
 
@@ -20,70 +21,83 @@ except ImportError:
     from vers_models.models import models
 
 
+from typing import List, Optional, Tuple, Union
+
+
 class TYPES_N_FUNC(Enum):
-    CSV = 'csv'
-    TSV = 'tsv'
-    JSON = 'json'
-    JSONL = 'jsonl'
-    PARQUET = 'parquet'
-    UNKNOWN = 'unknown'
+    """Supported tabular/structured file formats for batch CLI inference."""
+
+    CSV = "csv"
+    TSV = "tsv"
+    JSON = "json"
+    JSONL = "jsonl"
+    PARQUET = "parquet"
+    UNKNOWN = "unknown"
 
     @staticmethod
-    def from_str(label: str):
-        label = label.lower().lstrip('.')
-        if label == 'csv':
+    def from_str(label: str) -> "TYPES_N_FUNC":
+        cleaned = label.lower().lstrip(".")
+        if cleaned == "csv":
             return TYPES_N_FUNC.CSV
-        if label == 'tsv':
+        if cleaned == "tsv":
             return TYPES_N_FUNC.TSV
-        if label == 'json':
+        if cleaned == "json":
             return TYPES_N_FUNC.JSON
-        if label in {'jsonl', 'ndjson'}:
+        if cleaned in {"jsonl", "ndjson"}:
             return TYPES_N_FUNC.JSONL
-        if label == 'parquet':
+        if cleaned == "parquet":
             return TYPES_N_FUNC.PARQUET
         return TYPES_N_FUNC.UNKNOWN
 
     def as_suffix(self) -> str:
-        assert self.value != 'unknown', "UNKNOWN type has no suffix"
+        if self is TYPES_N_FUNC.UNKNOWN:
+            raise ValueError("UNKNOWN type has no file suffix")
         return f".{self.value}"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, str):
-            other = TYPES_N_FUNC.from_str(other)
+            return self.value == TYPES_N_FUNC.from_str(other).value
+        if isinstance(other, TYPES_N_FUNC):
+            return self.value == other.value
+        return NotImplemented
 
-        if not isinstance(other, TYPES_N_FUNC):
-            return NotImplemented("Can only compare TYPES_N_FUNC with str or TYPES_N_FUNC")
-
-        if self.value == 'unknown' or other.value == 'unknown':
-            raise ValueError("Cannot compare UNKNOWN type")
-
-        return self.value == other.value
+    def __hash__(self) -> int:
+        return hash(self.value)
 
 
-def read_input(input_path: Path) -> Tuple[pl.DataFrame, TYPES_N_FUNC]:
+def read_input(input_path: Path) -> tuple[pl.DataFrame, TYPES_N_FUNC]:
     type_ = TYPES_N_FUNC.from_str(input_path.suffix)
     if type_ == TYPES_N_FUNC.CSV:
         return pl.read_csv(input_path), type_
     if type_ == TYPES_N_FUNC.TSV:
-        return pl.read_csv(input_path, separator='\t'), type_
+        return pl.read_csv(input_path, separator="\t"), type_
     if type_ == TYPES_N_FUNC.JSON:
         return pl.read_json(input_path), type_
     if type_ == TYPES_N_FUNC.JSONL:
         return pl.read_ndjson(input_path), type_
     if type_ == TYPES_N_FUNC.PARQUET:
         return pl.read_parquet(input_path), type_
-    raise ValueError(f"Unsupported input type: {type_}, cannot read {input_path.suffix} files")
+    raise ValueError(f"Unsupported input file extension: {input_path.suffix!r}")
 
 
-def write_output(
-        df: pl.DataFrame,
-        output_path: Path,
-        type_: TYPES_N_FUNC
-) -> None:
+def infer_output_type(output_path: Path, fallback: TYPES_N_FUNC | None = None) -> TYPES_N_FUNC:
+    """Determine output format from output_path suffix, falling back to input format or Parquet."""
+    if output_path.suffix:
+        inferred = TYPES_N_FUNC.from_str(output_path.suffix)
+        if inferred == TYPES_N_FUNC.UNKNOWN:
+            raise ValueError(f"Unsupported output file extension: {output_path.suffix!r}")
+        return inferred
+    if fallback is not None and fallback != TYPES_N_FUNC.UNKNOWN:
+        return fallback
+    return TYPES_N_FUNC.PARQUET
+
+
+def write_output(df: pl.DataFrame, output_path: Path, type_: TYPES_N_FUNC) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     if type_ == TYPES_N_FUNC.CSV:
         df.write_csv(output_path)
     elif type_ == TYPES_N_FUNC.TSV:
-        df.write_csv(output_path, separator='\t')
+        df.write_csv(output_path, separator="\t")
     elif type_ == TYPES_N_FUNC.JSON:
         df.write_json(output_path)
     elif type_ == TYPES_N_FUNC.JSONL:
@@ -95,7 +109,6 @@ def write_output(
 
 
 def _prompt_user(what: str = "input") -> str:
-    """Core tty reader"""
     prompt = f"No {what} provided. Please enter your {what} (end with an empty line):"
     print(prompt)
     lines = []
@@ -110,32 +123,37 @@ def _prompt_user(what: str = "input") -> str:
     return "\n".join(lines).strip()
 
 
+def _read_nonblocking_stdin() -> str:
+    if sys.stdin.isatty():
+        return ""
+    try:
+        fileno = sys.stdin.fileno()
+        ready, _, _ = select.select([fileno], [], [], 0)
+        return sys.stdin.read() if ready else ""
+    except (OSError, ValueError, AttributeError):
+        return sys.stdin.read()
+
+
 def prompt_user(
-        input: Iterable[Optional[str]],
-        what: str = "input",
-        use_stdin: bool = True,
-) -> List[str]:
-    collected = []
+    inputs: Iterable[str | None],
+    what: str = "input",
+    use_stdin: bool = True,
+) -> list[str]:
+    """Resolve direct CLI strings, stdin input, or interactive tty input."""
+    collected: list[str] = []
     stdin_consumed = not use_stdin
-    for item in input:
-        if item == '-' or item is None:
+    for item in inputs:
+        if item == "-" or item is None:
             if not stdin_consumed:
-                if sys.stdin.isatty():
-                    stdin_text = ''
-                else:
-                    r, _, _ = select.select([sys.stdin], [], [], 0)
-                    if r:
-                        stdin_text = sys.stdin.read()
-                    else:
-                        stdin_text = ''
+                stdin_text = _read_nonblocking_stdin()
                 stdin_consumed = True
             else:
-                stdin_text = ''
+                stdin_text = ""
 
             stdin_text = stdin_text.strip()
             if not stdin_text:
                 if sys.stdin.isatty():
-                    stdin_text = _prompt_user()
+                    stdin_text = _prompt_user(what)
                     if not stdin_text:
                         raise ValueError(f"No {what} provided interactively.")
                 elif use_stdin:
@@ -143,50 +161,92 @@ def prompt_user(
                 else:
                     raise ValueError(f"No {what} provided from args and unable to prompt interactively.")
 
-            collected.extend([l for l in stdin_text.splitlines() if l.strip()])
+            collected.extend([line for line in stdin_text.splitlines() if line.strip()])
         else:
             collected.append(item)
 
     return collected
 
 
-def read_vocab_from_file(file: Union[str, Path], lang_code: str) -> List[str]:
-    if not isinstance(file, Path):
-        file = Path(file)
+def read_vocab_from_file(file: str | Path, lang_code: str) -> list[str]:
+    """Read extra vocabulary tokens from a newline-delimited .txt or .json file."""
+    file_path = Path(file)
+    if not file_path.exists():
+        raise FileNotFoundError(f"File {file_path} does not exist")
+    if not file_path.is_file():
+        raise ValueError(f"Path {file_path} is not a file")
+    if lang_code not in {"l1", "l2"}:
+        raise ValueError(f"Language code {lang_code!r} is unknown (expected 'l1' or 'l2')")
 
-    assert file.exists(), f"File {file} does not exist"
-    assert file.is_file(), f"File {file} is not a file"
-    assert lang_code in {"l1", "l2"}, f"Language code {lang_code} is unknown"
-
-    match file.suffix.lower():
-        case '.txt':
-            with file.open(mode="r", encoding="utf-8") as f:
-                return [e for e in f.readlines() if e]
-        case '.json':
-            with file.open(mode="r", encoding="utf-8") as f:
+    match file_path.suffix.lower():
+        case ".txt":
+            with file_path.open(mode="r", encoding="utf-8") as f:
+                return [line.rstrip("\r\n") for line in f if line.rstrip("\r\n")]
+        case ".json":
+            with file_path.open(mode="r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                assert lang_code in data, f"Language code {lang_code} is not present in the json dictionary provided"
+                if lang_code not in data:
+                    raise KeyError(f"Language code {lang_code!r} is not present in {file_path}")
                 data = data[lang_code]
-
-            assert isinstance(data,
-                              list), f"Language code {lang_code} is present in the json dictionary provided but incorrect data is associated !"
-
+            if not isinstance(data, list) or not all(isinstance(tok, str) for tok in data):
+                raise ValueError(f"Expected a list of strings for {lang_code!r} in {file_path}")
             return data
         case _:
-            raise ValueError(f"Unsupported file type: {file.suffix}")
+            raise ValueError(f"Unsupported file type: {file_path.suffix}")
 
 
-def pretty_time(ns: int) -> str:
-    """Convert nanoseconds to a pretty string representation of time"""
-    ns = ns // 1_000_000
-    ms = ns % 1_000
-    ns //= 1_000
-    s = ns % 60
-    ns //= 60
-    m = ns % 60
-    ns //= 60
-    h = ns
+def _parse_scalar(raw: str) -> Any:
+    lowered = raw.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if lowered in {"none", "null"}:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
+
+def parse_model_args(unknown: list[str]) -> dict[str, Any]:
+    """Parse dynamic `--key=value` and `--key value` model hyperparameter overrides."""
+    model_args: dict[str, Any] = {}
+    i = 0
+    while i < len(unknown):
+        arg = unknown[i]
+        if not arg.startswith("--"):
+            raise ValueError(f"Unknown argument format: {arg!r}")
+        body = arg[2:]
+        if "=" in body:
+            key, raw_val = body.split("=", 1)
+            i += 1
+        else:
+            key = body
+            if i + 1 >= len(unknown) or unknown[i + 1].startswith("--"):
+                raise ValueError(f"Missing value for argument --{key}")
+            raw_val = unknown[i + 1]
+            i += 2
+
+        if not key:
+            raise ValueError(f"Empty option name in {arg!r}")
+        model_args[key] = _parse_scalar(raw_val)
+    return model_args
+
+
+def pretty_time(elapsed_ns: int) -> str:
+    total_ms = elapsed_ns // 1_000_000
+    ms = total_ms % 1_000
+    total_s = total_ms // 1_000
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
     return f"{h}h {m}m {s}s {ms}ms"
 
 
