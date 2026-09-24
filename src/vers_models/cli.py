@@ -21,9 +21,6 @@ except ImportError:
     from vers_models.models import models
 
 
-from typing import List, Optional, Tuple, Union
-
-
 class TYPES_N_FUNC(Enum):
     """Supported tabular/structured file formats for batch CLI inference."""
 
@@ -250,270 +247,224 @@ def pretty_time(elapsed_ns: int) -> str:
     return f"{h}h {m}m {s}s {ms}ms"
 
 
-def main(*args, **kwargs):
-    """Delays the import of the main function to validate the arguments first without wasting time on imports."""
+def main(*args: Any, **kwargs: Any) -> pl.DataFrame | None:
     try:
-        from .main import main
+        from .main import main as _main
     except ImportError:
-        from vers_models.main import main
-    return main(*args, **kwargs)
+        from vers_models.main import main as _main
+    return _main(*args, **kwargs)
 
 
 def list_models() -> str:
-    """List all available models"""
     return "Available models:\n\t" + "\n\t".join(
-        f"{name} -> {model.__name__};"
+        f"{name} -> {model.__name__}"
         for name, model in models.items()
         if name != "base"
     )
 
 
-def cli():
-    models_str = list_models()
-
+def build_parser() -> ArgumentParser:
+    available_models = [name for name in models if name != "base"]
     parser = ArgumentParser()
 
+    parser.add_argument("--train", action="store_true", help="Train a new model")
+    parser.add_argument("--finetune", action="store_true", help="Fine-tune an existing model")
+    parser.add_argument("--num_epochs", type=int, help="Number of training epochs")
+    parser.add_argument("--batch_size", type=int, help="Fixed batch size (skips batch size search)")
+    parser.add_argument("--min_batch_size", type=int, help="Minimum batch size for search")
+    parser.add_argument("--max_batch_size", type=int, help="Maximum batch size for search")
     parser.add_argument(
-        "--train", action="store_true",
-        help="Train the model"
+        "--gradient_accumulation_steps",
+        type=int,
+        default=1,
+        help="Number of gradient accumulation steps (default: 1)",
+    )
+
+    parser.add_argument("--lang_input", type=str, default="", help="Path to input language file")
+    parser.add_argument("--lang_name", type=str, default=None, help="Name of the language dataset")
+    parser.add_argument(
+        "--from_lang",
+        type=str,
+        default=None,
+        help="Base language name to extend (--make_lang) or source checkpoint language (--finetune)",
+    )
+    parser.add_argument("--make_lang", action="store_true", help="Build and save language dataset")
+    parser.add_argument("--overwrite_lang", action="store_true", help="Overwrite existing language dataset")
+    parser.add_argument("--max_length", type=int, default=1000, help="Maximum token sequence length")
+    parser.add_argument("--l1_sep", type=str, default=None, action="append", help="Separator(s) for language 1")
+    parser.add_argument("--l2_sep", type=str, default=None, action="append", help="Separator(s) for language 2")
+    parser.add_argument(
+        "--l1_extra_vocab",
+        type=str,
+        action="append",
+        default=None,
+        help="Extra vocabulary tokens for language 1",
     )
     parser.add_argument(
-        "--num_epochs", type=int,
-        help="Number of epochs"
+        "--l1_extra_vocab_file",
+        type=str,
+        default=None,
+        help="Path to .txt or .json extra vocabulary for language 1",
     )
     parser.add_argument(
-        "--batch_size", type=int,
-        help="Batch size for training, if specified would not search for the best batch size"
+        "--l2_extra_vocab",
+        type=str,
+        action="append",
+        default=None,
+        help="Extra vocabulary tokens for language 2",
     )
     parser.add_argument(
-        "--min_batch_size", type=int,
-        help="Minimum batch size, if specified with max_batch_size would search for the best batch size"
+        "--l2_extra_vocab_file",
+        type=str,
+        default=None,
+        help="Path to .txt or .json extra vocabulary for language 2",
+    )
+
+    parser.add_argument("--full_eval", action="store_true", help="Run full dataset evaluation")
+    parser.add_argument(
+        "--eval_split",
+        type=str,
+        choices=["dev", "test"],
+        default="dev",
+        help="Dataset split to evaluate (default: dev)",
     )
     parser.add_argument(
-        "--max_batch_size", type=int,
-        help="Maximum batch size, if specified with min_batch_size would search for the best batch size"
+        "--eval_formats",
+        nargs="+",
+        choices=["parquet", "csv", "json", "ndjson"],
+        default=["parquet"],
+        help="Output format(s) for --full_eval (default: parquet)",
+    )
+    parser.add_argument("--nb_predictions", type=int, default=10, help="Number of sample predictions")
+
+    parser.add_argument("--model_class", type=str, choices=available_models, default=None, help="Model class to use")
+    parser.add_argument(
+        "--model_help",
+        type=str,
+        choices=available_models,
+        default=None,
+        help="Show hyperparameter options for a model class and exit",
+    )
+    parser.add_argument("--config", type=str, default=None, help="Path to custom model JSON config file")
+    parser.add_argument("--work_dir", type=str, default=None, help="Workspace root directory (overrides VERS_ROOT)")
+    parser.add_argument("--datetime_str", type=str, default=None, help="Checkpoint timestamp to load")
+    parser.add_argument(
+        "--default_to_latest",
+        action=BooleanOptionalAction,
+        default=True,
+        help="Load the latest compatible checkpoint if --datetime_str is omitted",
+    )
+
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}", help="Show version")
+    parser.add_argument("--list_models", action="version", version=list_models(), help="List available models")
+    parser.add_argument("--with_profiler", action="store_true", help="Enable torch.profiler tracing")
+    parser.add_argument("--single_lang", action="store_true", help="Use single-language autoencoder mode")
+    parser.add_argument(
+        "--get_partial_forward",
+        action="store_true",
+        help="Export encoder latent representations after evaluation",
     )
 
     parser.add_argument(
-        "--lang_input", type=str, default="",
-        help="Path to the input language data"
+        "--input",
+        action="append",
+        nargs="?",
+        const="-",
+        help="Direct input text (repeatable) or '-' / bare flag for stdin/tty prompt",
     )
     parser.add_argument(
-        "--lang_name", type=str, required=True,
-        help="Name of the language data"
+        "--input_file",
+        type=str,
+        default=None,
+        help="Input file (CSV, TSV, JSON, JSONL/NDJSON, or Parquet) for batch inference",
     )
     parser.add_argument(
-        "--from_lang", type=str, default=None,
-        help="Base language name to extend from when making a new language (optional)"
+        "--input_file_col",
+        type=str,
+        default="input",
+        help="Column name containing inputs (default: 'input')",
     )
+    parser.add_argument("--output_file", type=str, default=None, help="Output file path (otherwise stdout)")
     parser.add_argument(
-        "--make_lang", action="store_true",
-        help="Make language data"
+        "--output_file_col",
+        type=str,
+        default="output",
+        help="Column name for predictions (default: 'output')",
     )
-    parser.add_argument(
-        "--overwrite_lang", action="store_true",
-        help="Overwrite existing language data if it exists"
-    )
+    return parser
 
-    parser.add_argument(
-        "--max_length", type=int, default=1000,
-        help="Maximum length of sentences when creating language data (default: 1000)"
-    )
-    parser.add_argument(
-        "--l1_sep", type=str, default=None, action="append",
-        help="Separator for language 1 (input language). Can be a single separator string."
-    )
-    parser.add_argument(
-        "--l2_sep", type=str, default=None, action="append",
-        help="Separator for language 2 (output language). Can be a single separator string."
-    )
 
-    parser.add_argument(
-        "--l1_extra_vocab", type=str, action="append", default=None,
-        help="Extra vocabulary tokens to include for language 1. Can be specified multiple times."
-    )
-    parser.add_argument(
-        "--l1_extra_vocab_file", type=str, default=None,
-        help="Overrides the `l1_extra_vocab` parameter !"
-             "\nExtra vocabulary tokens to include for language 1 from a file,"
-             "\neither a `.txt` in which tokens are separated by a newline"
-             "\nor a `.json` where each token is an element of the root list"
-             "\nor the list that is the value pair of the `'l1'` key in the root dict"
-    )
+def cli(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    parsed, unknown = parser.parse_known_args(argv)
 
-    parser.add_argument(
-        "--l2_extra_vocab", type=str, action="append", default=None,
-        help="Extra vocabulary tokens to include for language 2. Can be specified multiple times."
-    )
-    parser.add_argument(
-        "--l2_extra_vocab_file", type=str, default=None,
-        help="Overrides the `l2_extra_vocab` parameter !"
-             "\nExtra vocabulary tokens to include for language 2 from a file,"
-             "\neither a `.txt` in which tokens are separated by a newline"
-             "\nor a `.json` where each token is an element of the root list"
-             "\nor the list that is the value pair of the `'l2'` key in the root dict"
-    )
+    if parsed.model_help is not None:
+        print(models[parsed.model_help].format_model_help())
+        return
 
-    parser.add_argument(
-        "--full_eval", action="store_true",
-        help="Run full evaluation"
+    if not parsed.lang_name:
+        parser.error("--lang_name is required")
+    standalone_make_lang = parsed.make_lang and not (
+        parsed.train
+        or parsed.finetune
+        or parsed.full_eval
+        or parsed.get_partial_forward
+        or parsed.datetime_str
+        or parsed.input is not None
+        or parsed.input_file is not None
     )
-    parser.add_argument(
-        "--nb_predictions", type=int, default=10,
-        help="Number of predictions to make"
-    )
+    if not parsed.model_class and not standalone_make_lang:
+        parser.error("--model_class is required")
 
-    parser.add_argument(
-        "--model_class", type=str, required=True,
-        help="Model class to use"
-    )
+    if parsed.train and parsed.finetune:
+        parser.error("--train and --finetune are mutually exclusive")
 
-    parser.add_argument(
-        "--datetime_str", type=str, default=None,
-        help="Datetime string for loading the model"
-    )
-    parser.add_argument(
-        "--default_to_latest", action="store_false",
-        help="Use the latest model if datetime_str is not provided"
-    )
-
-    parser.add_argument(
-        "--version", action="version",
-        version=f"%(prog)s {__version__}",
-        help="Show the version of the program"
-    )
-    parser.add_argument(
-        "--list_models", action="version",
-        version=models_str,
-        help="List all available models"
-    )
-    parser.add_argument(
-        "--with_profiler", action="store_true",
-        help="Enable profiling of training and evaluation"
-    )
-    parser.add_argument(
-        "--single_lang", action="store_true",
-        help="Use single language mode (autoencoder)"
-    )
-    parser.add_argument(
-        "--get_partial_forward", action="store_true",
-        help=
-        "Get the partial forward pass of the model as an output (useful for autoencoders or similar models)"
-        "\nThe output will be the encoder output of the model."
-        "\nThis functionality is not available for autoencoder models"
-    )
-
-    parser.add_argument(
-        "--input", action='append', nargs='?', const='-',
-        help="Direct input (repeatable). Use --input 'text' or --input without value to read from stdin"
-             "\n(or prompt for interactive input if empty). Multiple --input allowed."
-    )
-
-    parser.add_argument(
-        "--input_file", type=str, default=None,
-        help="JSON file (list of dicts) with at least one 'input' column for batch inference"
-    )
-    parser.add_argument(
-        "--input_file_col", type=str, default="input",
-        help="Column name to use for input from the input_file (default: 'input')"
-    )
-
-    parser.add_argument(
-        "--output_file", type=str, default=None,
-        help="Output path (otherwise stdout)"
-    )
-    parser.add_argument(
-        "--output_file_col", type=str, default="output",
-        help="Column name to use as output added to the input_file (default: 'output')"
-    )
-
-    parsed, unknown = parser.parse_known_args()
-    print("Parsed arguments:", parsed)
-    print("Unknown arguments:", unknown)
-
-    if parsed.train:
-        assert parsed.num_epochs is not None, "num_epochs must be specified when training"
-        if parsed.batch_size is None:
-            assert parsed.min_batch_size is not None, "min_batch_size must be specified when training if batch_size is not specified"
-            assert parsed.max_batch_size is not None, "max_batch_size must be specified when training if batch_size is not specified"
+    if parsed.train or parsed.finetune:
+        if parsed.num_epochs is None:
+            parser.error("--num_epochs must be specified when training or fine-tuning")
+        if parsed.batch_size is None and (parsed.min_batch_size is None or parsed.max_batch_size is None):
+            parser.error("Specify --batch_size or both --min_batch_size and --max_batch_size")
 
     inference_requested = parsed.input_file is not None or parsed.input is not None
-    if inference_requested and parsed.train:
-        raise ValueError("Please choose between training (--train) and inference (--input_file or --input), not both.")
+    if inference_requested and (parsed.train or parsed.finetune):
+        parser.error("Cannot combine training/fine-tuning with inference (--input / --input_file)")
 
-    if inference_requested and parsed.full_eval:
-        print("Warning: --full_eval is ignored during inference.")
-        parsed.full_eval = False
+    if parsed.input_file is not None and parsed.input is not None:
+        parser.error("Cannot use both --input_file and --input simultaneously")
 
-    model_args = {}
-    for arg in unknown:
-        if arg.startswith("--") and "=" in arg:
-            key, value = arg[2:].split("=", 1)
-            model_args[key] = value
-        else:
-            raise ValueError(f"Unknown argument format: {arg}.")
+    model_args = parse_model_args(unknown)
 
-    for key, value in model_args.items():
-        if isinstance(value, str) and value.isdigit():
-            model_args[key] = int(value)
-        else:
-            if isinstance(value, str):
-                try:
-                    model_args[key] = float(value)
-                except ValueError:
-                    pass
-
-    print("Model arguments:", model_args)
-
-    user_inputs = None
-    user_df = None
+    user_df: pl.DataFrame | None = None
+    input_file_type: TYPES_N_FUNC | None = None
     if parsed.input_file is not None:
         input_path = Path(parsed.input_file)
         if not input_path.exists():
-            raise ValueError(f"Input file {input_path} does not exist")
-        user_df, type_ = read_input(input_path)
-        print(f"Input file read as type {type_}")
-        if not user_df.height:
-            raise ValueError("The input file is empty")
+            parser.error(f"Input file {input_path} does not exist")
+        user_df, input_file_type = read_input(input_path)
+        if user_df.height == 0:
+            parser.error("The input file is empty")
         if parsed.input_file_col not in user_df.columns:
-            if parsed.input_file_col == 'input':
-                raise ValueError(
-                    "The input file must contain an `input` column"
-                    "\nor you must specify the correct column name with `--input_file_col`"
-                )
-            else:
-                raise ValueError(
-                    f"The input file does not contain the specified column '{parsed.input_file_col}'"
-                    "\nPlease check the column name and reflect it with `--input_file_col`"
-                    "\nThe current file columns are:"
-                    f"\n{', '.join(user_df.columns)}"
-                )
-
-    if parsed.input is not None:
+            parser.error(
+                f"Column {parsed.input_file_col!r} not found in {input_path}. "
+                f"Available columns: {', '.join(user_df.columns)}"
+            )
+    elif parsed.input is not None:
         collected = prompt_user(parsed.input, "input", use_stdin=True)
-        if collected:
-            if user_df is not None:
-                raise ValueError("Cannot use both --input_file and --input options simultaneously.")
-            user_inputs = collected
-            user_df = pl.DataFrame({"input": user_inputs})
-            user_inputs = None
+        user_df = pl.DataFrame({parsed.input_file_col: collected})
 
     output_path = Path(parsed.output_file) if parsed.output_file is not None else None
 
     l1_extra_vocab = (
         read_vocab_from_file(parsed.l1_extra_vocab_file, "l1")
         if parsed.l1_extra_vocab_file is not None
-        else
-        prompt_user(parsed.l1_extra_vocab, "l1_extra_vocab", use_stdin=False)
+        else prompt_user(parsed.l1_extra_vocab, "l1_extra_vocab", use_stdin=False)
         if parsed.l1_extra_vocab is not None
         else None
     )
-
     l2_extra_vocab = (
         read_vocab_from_file(parsed.l2_extra_vocab_file, "l2")
         if parsed.l2_extra_vocab_file is not None
-        else
-        prompt_user(parsed.l2_extra_vocab, "l2_extra_vocab", use_stdin=False)
+        else prompt_user(parsed.l2_extra_vocab, "l2_extra_vocab", use_stdin=False)
         if parsed.l2_extra_vocab is not None
         else None
     )
@@ -521,7 +472,8 @@ def cli():
     start_time = ns()
     res = main(
         do_train=parsed.train,
-        num_epochs=parsed.num_epochs,
+        finetune=parsed.finetune,
+        num_epochs=parsed.num_epochs if parsed.num_epochs is not None else 10,
         batch_size=parsed.batch_size,
         min_batch_size=parsed.min_batch_size,
         max_batch_size=parsed.max_batch_size,
@@ -536,30 +488,35 @@ def cli():
         l1_extra_vocab=l1_extra_vocab,
         l2_extra_vocab=l2_extra_vocab,
         full_eval=parsed.full_eval,
+        eval_split=parsed.eval_split,
+        eval_formats=parsed.eval_formats,
         nb_predictions=parsed.nb_predictions,
-        model_class=parsed.model_class,
+        model_class=parsed.model_class or "no_attn",
         model_args=model_args,
         datetime_str=parsed.datetime_str,
         default_to_latest=parsed.default_to_latest,
         with_profiler=parsed.with_profiler,
         single_lang=parsed.single_lang,
         get_partial_forward=parsed.get_partial_forward,
-        user_inputs=user_inputs,
         user_df=user_df,
         user_df_input_col=parsed.input_file_col if user_df is not None else None,
         output_file_col=parsed.output_file_col if user_df is not None else None,
-        output_path=output_path,
+        work_dir=parsed.work_dir,
+        config_path=parsed.config,
+        gradient_accumulation_steps=parsed.gradient_accumulation_steps,
     )
-    print(f"Done ! Took {pretty_time(ns() - start_time)}")
+    print(f"Done in {pretty_time(ns() - start_time)}")
 
     if res is not None:
         if output_path is not None:
-            if output_path.is_dir():
-                output_path = output_path / f"output{type_.as_suffix()}"
-            else:
-                output_path = output_path.with_suffix(type_.as_suffix())
-            write_output(res, output_path, type_)
-            print(f"Output written to {output_path}")
+            out_type = infer_output_type(output_path, fallback=input_file_type)
+            target_path = (
+                output_path / f"output{out_type.as_suffix()}"
+                if output_path.is_dir()
+                else output_path.with_suffix(out_type.as_suffix())
+            )
+            write_output(res, target_path, out_type)
+            print(f"Output written to {target_path}")
         else:
             print(res)
 
